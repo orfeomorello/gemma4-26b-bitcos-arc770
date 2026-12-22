@@ -149,7 +149,7 @@ def extract_text_content(content) -> str:
 GEMMA_TOOL_CALL_START = "<|tool_call>"
 GEMMA_TOOL_CALL_END = "<tool_call|>"
 GEMMA_TOOL_STR = '<|"|>'
-_GEMMA_SCHEMA_STD_KEYS = {"description", "type", "properties", "required", "nullable"}
+_GEMMA_SCHEMA_STD_KEYS = {"description", "type", "properties", "required", "nullable", "additionalProperties"}
 
 
 def _gemma_type_str(t) -> str:
@@ -203,11 +203,15 @@ def _gemma_format_parameters(properties, required=None, filter_keys: bool = Fals
             if isinstance(items, dict) and items:
                 iparts = []
                 for ik in sorted(items.keys(), key=lambda x: str(x)):
+                    if ik == "additionalProperties":
+                        continue
                     iv = items[ik]
                     if iv is None:
                         continue
                     if ik == "properties":
-                        iparts.append("properties:{" + _gemma_format_parameters(iv, items.get("required") or []) + "}")
+                        fp = _gemma_format_parameters(iv, items.get("required") or [])
+                        if fp:
+                            iparts.append("properties:{" + fp + "}")
                     elif ik == "required":
                         iparts.append("required:[" + ",".join(GEMMA_TOOL_STR + str(x) + GEMMA_TOOL_STR for x in iv) + "]")
                     elif ik == "type":
@@ -220,13 +224,18 @@ def _gemma_format_parameters(properties, required=None, filter_keys: bool = Fals
         if vtype_u == "OBJECT":
             props = value.get("properties")
             if isinstance(props, dict):
-                add("properties:{" + _gemma_format_parameters(props, value.get("required") or []) + "}")
+                fp = _gemma_format_parameters(props, value.get("required") or [])
+                if fp:
+                    add("properties:{" + fp + "}")
             elif isinstance(value, dict):
-                add("properties:{" + _gemma_format_parameters(value, value.get("required") or [], filter_keys=True) + "}")
+                fp = _gemma_format_parameters(value, value.get("required") or [], filter_keys=True)
+                if fp:
+                    add("properties:{" + fp + "}")
             req = value.get("required")
             if req:
                 add("required:[" + ",".join(GEMMA_TOOL_STR + str(x) + GEMMA_TOOL_STR for x in req) + "]")
-        add("type:" + _gemma_type_str(vtype))
+        if vtype is not None:
+            add("type:" + _gemma_type_str(vtype))
         out.append(str(key) + ":{" + ",".join(parts) + "}")
     return ",".join(out)
 
@@ -649,6 +658,7 @@ class Gemma4ToolStreamFilter:
         self.enabled = bool(enabled)
         self.buf = ""
         self.in_call = False
+        self.malformed_calls = 0
 
     def feed(self, text: str) -> list[tuple[str, object]]:
         if not self.enabled:
@@ -702,6 +712,7 @@ class Gemma4ToolStreamFilter:
                 if parsed is not None:
                     events.append(("tool_call", parsed))
                 else:
+                    self.malformed_calls += 1
                     events.append(("content", GEMMA_TOOL_CALL_START + body + GEMMA_TOOL_CALL_END))
                 continue
             if final:
@@ -713,6 +724,7 @@ class Gemma4ToolStreamFilter:
                     events.append(("tool_call", parsed))
                     self.buf = body[endpos:]
                     continue
+                self.malformed_calls += 1
                 events.append(("content", GEMMA_TOOL_CALL_START + body))
                 break
             break
@@ -2686,6 +2698,18 @@ class Gemma4Server:
         bonus = sample_token(logits_batch[len(draft)], running_hist, params, self.rng)
         return accepted, bonus
 
+    def _resolve_sample_params(self, body: dict, tools_enabled: bool) -> dict:
+        params = dict(body)
+        if params.get("temperature") is None and tools_enabled:
+            tool_temp = float(getattr(self.args, "tool_temperature", 0.2))
+            if tool_temp >= 0.0:
+                params["temperature"] = tool_temp
+        if params.get("repeat_penalty") is None:
+            rp = float(getattr(self.args, "repeat_penalty", 1.0))
+            if rp != 1.0:
+                params["repeat_penalty"] = rp
+        return params
+
     def generate_chat(self, body: dict, emit_delta=None, emit_tool_call=None) -> dict:
         """Run chat completion generation.
 
@@ -2696,6 +2720,7 @@ class Gemma4Server:
         messages = body.get("messages") or []
         req_tools = body.get("tools") or []
         tools_enabled = bool(req_tools)
+        sample_params = self._resolve_sample_params(body, tools_enabled)
         enable_thinking = self._resolve_thinking(body)
         prompt_ids, vision_spans, vision_stats = build_gemma4_multimodal_inputs(
             messages, self.tok, enable_thinking, getattr(self.eng, "vision", None), body
@@ -2760,9 +2785,12 @@ class Gemma4Server:
                 return
             closed, r_txt, c_txt = split_gemma4_channels(cur_text)
             if closed:
-                if len(r_txt) > stream_state["sent_r"]:
+                if enable_thinking and len(r_txt) > stream_state["sent_r"]:
                     emit_delta("reasoning_content", r_txt[stream_state["sent_r"]:])
                     stream_state["sent_r"] = len(r_txt)
+                if not enable_thinking and not stream_state.get("saw_closed_channel"):
+                    stream_state["saw_closed_channel"] = True
+                    stream_state["sent_c"] = 0
                 stream_state["think_closed"] = True
                 if len(c_txt) > stream_state["sent_c"]:
                     emit_visible_delta(c_txt[stream_state["sent_c"]:])
@@ -2776,6 +2804,10 @@ class Gemma4Server:
                     emit_delta("reasoning_content", c_txt[stream_state["sent_r"]:safe_end])
                     stream_state["sent_r"] = safe_end
             else:
+                if cur_text.startswith("<|channel>") or (
+                    len(cur_text) < len("<|channel>") and "<|channel>".startswith(cur_text)
+                ):
+                    return
                 if len(c_txt) > stream_state["sent_c"]:
                     emit_visible_delta(c_txt[stream_state["sent_c"]:])
                     stream_state["sent_c"] = len(c_txt)
@@ -2833,7 +2865,7 @@ class Gemma4Server:
                     in_code_block = not in_code_block
 
             tool_stop_ids = self.tool_call_end_ids if tools_enabled else set()
-            cur_tok = sample_token(lg, hist, body, self.rng)
+            cur_tok = sample_token(lg, hist, sample_params, self.rng)
             while len(gen) < max_tokens:
                 if cur_tok in tool_stop_ids:
                     gen.append(cur_tok)
@@ -2870,7 +2902,7 @@ class Gemma4Server:
                         flush_stream(text)
                     if len(gen) >= max_tokens:
                         break
-                    cur_tok = sample_token(lg, hist, body, self.rng)
+                    cur_tok = sample_token(lg, hist, sample_params, self.rng)
                     continue
 
                 gen.append(cur_tok)
@@ -2914,7 +2946,7 @@ class Gemma4Server:
                     and (max_tokens - len(gen)) >= 2
                     and (think_room is None or think_room >= max(self.eng.mtp_k, self.eng.pld_k if self.eng.pld_mtp_enabled else 0))
                 ):
-                    req_temp = float(body.get("temperature", 1.0) if body.get("temperature") is not None else 1.0)
+                    req_temp = float(sample_params.get("temperature", 1.0) if sample_params.get("temperature") is not None else 1.0)
                     use_pld_now = bool(self.eng.pld_mtp_enabled and req_temp <= 0.2)
                     drafts: list[int] = []
                     draft_dists: list[tuple[np.ndarray, np.ndarray]] = []
@@ -2939,7 +2971,7 @@ class Gemma4Server:
                         k_mtp = self.eng.mtp_k
                         tp0 = time.perf_counter()
                         drafts, draft_dists = self.eng.mtp.propose(
-                            cur_tok, self.eng.last_hn, self.eng.pos, k_mtp, hist, body, self.rng
+                            cur_tok, self.eng.last_hn, self.eng.pos, k_mtp, hist, sample_params, self.rng
                         )
                         mtp_prop_ms += (time.perf_counter() - tp0) * 1e3
                         if drafts:
@@ -2952,7 +2984,7 @@ class Gemma4Server:
                         backbone_ms += (time.perf_counter() - tb0) * 1e3
                         backbone_steps += 1
 
-                        acc_toks, next_tok = verify_mtp_top64(t_vals, t_idx, drafts, draft_dists, hist, body, self.rng)
+                        acc_toks, next_tok = verify_mtp_top64(t_vals, t_idx, drafts, draft_dists, hist, sample_params, self.rng)
                         n_acc = len(acc_toks)
                         if used_pld:
                             pld_accepted += n_acc
@@ -3034,7 +3066,7 @@ class Gemma4Server:
                     logits_batch = self.eng.verify_draft(cur_tok, draft, pad_to=pad_m)
                     backbone_ms += (time.perf_counter() - tb0) * 1e3
                     backbone_steps += 1
-                    acc_toks, next_tok = self._verify_pld_batch(logits_batch, draft, hist, body)
+                    acc_toks, next_tok = self._verify_pld_batch(logits_batch, draft, hist, sample_params)
                     if draft_src == "pld":
                         pld_accepted += len(acc_toks)
                     else:
@@ -3065,7 +3097,7 @@ class Gemma4Server:
                 else:
                     lg = self.eng.step(cur_tok)
                     backbone_steps += 1
-                    cur_tok = sample_token(lg, hist, body, self.rng)
+                    cur_tok = sample_token(lg, hist, sample_params, self.rng)
 
             if not need_per_tok_decode:
                 text = self.tok.decode(gen, skip_special_tokens=False)
@@ -3076,7 +3108,7 @@ class Gemma4Server:
         # Flush any trailing unemitted characters in streaming mode
         if emit_delta is not None:
             if closed:
-                if len(reasoning) > stream_state["sent_r"]:
+                if enable_thinking and len(reasoning) > stream_state["sent_r"]:
                     emit_delta("reasoning_content", reasoning[stream_state["sent_r"]:])
                 if len(content) > stream_state["sent_c"]:
                     emit_visible_delta(content[stream_state["sent_c"]:])
@@ -3115,8 +3147,10 @@ class Gemma4Server:
         n_think = (think_end_gen_idx if think_end_gen_idx is not None else n_gen) if enable_thinking else 0
         tok_per_s = n_gen / (decode_ms / 1e3) if n_gen > 0 else 0.0
 
-        if closed:
+        if closed and enable_thinking:
             msg_obj: dict = {"role": "assistant", "content": visible_content, "reasoning_content": reasoning}
+        elif closed:
+            msg_obj = {"role": "assistant", "content": visible_content}
         elif enable_thinking:
             msg_obj = {"role": "assistant", "content": "", "reasoning_content": content}
         else:
@@ -3162,6 +3196,12 @@ class Gemma4Server:
             timings["eagle3_sync_ms"] = round(e3_sync_ms, 1)
 
         if self.args.log:
+            if tool_filter.malformed_calls:
+                print(
+                    f"[gemma4] WARNING: {tool_filter.malformed_calls} malformed/unclosed <|tool_call> block(s) "
+                    f"emitted as plain text (fin={finish_reason})",
+                    flush=True,
+                )
             pld_str = f" pld={pld_hits}h/{pld_accepted}/{pld_drafted}({100.0*pld_accepted/pld_drafted:.0f}%)" if pld_drafted else ""
             e3_str = f" eagle3={e3_accepted}/{e3_drafted}" if e3_drafted else ""
             mtp_str = f" mtp={mtp_hits}h/{mtp_accepted}/{mtp_drafted}({100.0*mtp_accepted/mtp_drafted:.0f}%)" if mtp_drafted else ""
@@ -3561,6 +3601,11 @@ def make_handler(srv: Gemma4Server):
                                 "max_context_length": ctx_len,
                                 "loaded_context_length": ctx_len,
                                 "max_output_tokens": max_out_len,
+                                "vision": has_vision,
+                                "capabilities": {
+                                    "vision": has_vision,
+                                    "thinking": srv.args.think == "on",
+                                },
                             }
                         ],
                     }
@@ -3734,6 +3779,8 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--vision-precision", choices=("f16", "f32"), default="f16", help="OpenVINO GPU inference precision hint for vision encoder (default f16: 163ms/frame, cos_sim=0.9959)")
     ap.add_argument("--model-id", default="gemma-4-26b-a4b-ternary-ov")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--tool-temperature", type=float, default=0.2, help="Default temperature when tools are supplied and client omits temperature (set <0 to disable)")
+    ap.add_argument("--repeat-penalty", type=float, default=1.0, help="Default repeat_penalty when client omits it (default 1.0 = disabled)")
     ap.add_argument("--fake", action="store_true", help="Protocol test mode without loading OpenVINO model")
     ap.add_argument("--fake-script", default="<|channel>thought\nLet me reason briefly.<channel|>Hello from Gemma 4!")
     ap.add_argument("--log", action="store_true")

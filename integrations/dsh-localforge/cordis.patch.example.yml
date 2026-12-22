@@ -16,6 +16,7 @@
         contextWindow: 262144
         maxTokens: 16384
         vision: true
+        preset: code
 - id: agent-default-model
   config:
     provider: localforge
