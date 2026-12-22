@@ -83,3 +83,19 @@ The server returns tool calls; the harness executes the tools. With thinking
 off the model can generate imperfect arguments (for example wrong PowerShell
 property names); the call is still delivered and the harness reports the tool
 error, so the model can retry.
+
+## Practical limitations with Gemma 4 26B-A4B BITCOS
+
+- **`dsh-localforge` `0.1.6+`** includes the required plugin fixes natively
+  (16,384 `defaultMaxTokens`, Gemma 4 `think_budget` / `capabilities.thinking`
+  discovery, SSE `: keepalive` pulsing with real `idleWatchdog` enforcement,
+  and `\n\n` joining for multi-block `system` prompts).
+- **What works:** simple single-step tool round-trips (`read`, `glob`,
+  explicit `pwsh` commands) and document/PDF/vision analysis work end-to-end.
+- **What does not work reliably:** `apply_patch` and autonomous multi-step
+  coding workflows. Because `dsh` steers the model toward `apply_patch` with a
+  custom patch DSL (`*** Begin Patch` / `*** Move to:` / `*** End Patch`),
+  this 4B-active mixed-ternary model frequently invents directives or echoes
+  schema text into a repetition loop (especially with `--think off`).
+- For file operations in `dsh`, explicitly ask for `pwsh` or use a larger
+  coding-oriented model for autonomous edits.

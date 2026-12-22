@@ -102,6 +102,35 @@ when tools are supplied. The server returns tool calls; the client executes
 the tools and sends the results back as `role: "tool"` messages. Accuracy of
 the generated arguments depends on the model and improves with thinking on.
 
+## Model limitations (tool calling & agentic harnesses)
+
+While the OpenAI-compatible protocol and Gemma 4 tool-calling bridge work
+end-to-end, `Gemma-4-26B-A4B-BITCOS-Ternary` has intrinsic model-capacity
+limits when used inside full agentic harnesses such as DeepSeek Harness (`dsh`):
+
+- **Best suited for:** chat, summarization, document/PDF/vision analysis, and
+  simple single-step JSON tool calls (`read`, `glob`, or explicit `pwsh` shell
+  commands).
+- **4B active parameters in mixed-ternary:** Gemma 4 26B-A4B activates only ~4B
+  parameters per token, quantized to mixed-ternary (BITCOS). Against heavy
+  agentic harnesses (e.g. 36 tools and >15k-token system prompts), reliability
+  drops on multi-line payloads and long autonomous tool chains.
+- **Proprietary patch DSLs (`apply_patch`):** harnesses like `dsh` steer the
+  model toward `apply_patch` using a custom multi-line patch syntax
+  (`*** Begin Patch` / `*** Move to:` / `*** End Patch`) that Gemma 4 was not
+  trained on. Even for simple file renames or copies, the model often picks
+  `apply_patch` over shell tools, invents directives (`*** Rename to:`), echoes
+  schema descriptions, and falls into repetition loops (which the server's
+  loop breaker terminates safely, without executing on disk).
+- **`--think off` vs `--think on`:** with thinking disabled, the model must
+  commit to tool choice and arguments on token 1 without planning, which
+  further reduces accuracy on non-trivial calls. Enabling `--think on` improves
+  tool selection at higher latency, but this quantized 4B-active model is still
+  **not recommended as an autonomous coding agent**.
+- **Practical tip:** if you use it in `dsh` for simple file tasks, ask
+  explicitly for a shell tool (e.g. *"use `pwsh` to rename ..."*), or switch to
+  a stronger coding model for autonomous patching.
+
 ## Tested with
 
 | Component | Version |
