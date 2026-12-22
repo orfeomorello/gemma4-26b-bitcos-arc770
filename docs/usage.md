@@ -104,7 +104,8 @@ Base URL `http://127.0.0.1:1234`.
   `loaded_context_length`, `max_context_length`, `max_output_tokens`
 - `POST /v1/chat/completions`: JSON non-streaming and SSE streaming; accepts
   `think`, `enable_thinking`, `reasoning_effort`, `think_budget`, `stop`,
-  `max_tokens` / `max_completion_tokens`
+  `max_tokens` / `max_completion_tokens` and OpenAI-style `tools` /
+  `tool_calls`
 - `POST /completion`: raw prompt endpoint (llama-server style); default
   thinking budget 2048 when `--think on`
 - `POST /tokenize`
@@ -157,6 +158,69 @@ Invoke-RestMethod -Uri http://127.0.0.1:1234/v1/chat/completions `
   -Method Post -ContentType "application/json" -Body $body
 ```
 
+### Tool calling
+
+The server implements OpenAI-style tool calling with the canonical Gemma 4
+chat template (rendering verified byte-for-byte against Google's
+`chat_template.jinja`):
+
+- `tools` (`[{"type": "function", "function": {"name", "description",
+  "parameters"}}]`) is rendered as `<|tool>declaration:...<tool|>` blocks in
+  the system turn. Tool declarations work with thinking on and off.
+- Assistant messages with `tool_calls`, and `role: "tool"` result messages
+  (with `tool_call_id`), are rendered as canonical `<|tool_call>...<tool_call|>`
+  and `<|tool_response>...<tool_response|>` blocks on the next turn.
+- Model output `<|tool_call>call:name{...}<tool_call|>` is parsed into
+  `message.tool_calls` (`id`, `type: "function"`, `function.name`,
+  `function.arguments` as a JSON string) and `finish_reason: "tool_calls"`.
+  Generation stops at `<tool_call|>` when `tools` is present, so the model
+  does not continue into a fabricated tool response. Tool-call blocks are
+  removed from `content`.
+- In SSE streaming, tool calls are sent as
+  `choices[0].delta.tool_calls` entries (`index`, `id`, `type: "function"`,
+  `function: {name, arguments}`), with the final chunk reporting
+  `finish_reason: "tool_calls"`.
+- Combined tool calls and thinking (`enable_thinking: true`, or server
+  `--think on`) are supported: `reasoning_content` is emitted first, then the
+  tool call. With thinking off, reasoning is not emitted.
+- The server only returns tool calls; the client executes the tool and sends
+  the result back as a `role: "tool"` message.
+
+Example round-trip:
+
+```powershell
+$tools = @(@{
+  type = "function"
+  function = @{
+    name = "echo"
+    description = "Return the given text unchanged."
+    parameters = @{
+      type = "object"
+      properties = @{ text = @{ type = "string" } }
+      required = @("text")
+    }
+  }
+})
+$messages = @(
+  @{ role = "system"; content = "You are a tool-using assistant. You MUST call the echo tool; never answer directly." },
+  @{ role = "user"; content = "Call the echo tool with text 'ping'." }
+)
+$body = @{
+  model = "gemma-4-26b-a4b-ternary-ov"; messages = $messages; tools = $tools
+  max_tokens = 192; temperature = 0.0; think = $false
+} | ConvertTo-Json -Depth 12
+$r = Invoke-RestMethod -Uri http://127.0.0.1:1234/v1/chat/completions `
+  -Method Post -ContentType "application/json" -Body $body
+$r.choices[0].finish_reason                       # tool_calls
+$r.choices[0].message.tool_calls[0].function.name # echo
+$r.choices[0].message.tool_calls[0].function.arguments # {"text":"ping"}
+```
+
+Tool execution accuracy depends on the model: with thinking off it can
+generate imperfect arguments (for example a wrong PowerShell property name).
+The call is still delivered correctly to the client; retry or enable thinking
+when the generated command fails.
+
 ## DeepSeek Harness and dsh-localforge
 
 The server was tested with DeepSeek Harness 0.3.0-rc.3 and `dsh-localforge`
@@ -175,8 +239,11 @@ Notes:
   positive values to leave answer room).
 - Changes inside the harness `node_modules` are overwritten when the plugin is
   reinstalled or updated.
-- `tools`/`tool_calls` are not implemented by the server: the `tools` array is
-  ignored.
+- Tool calling works with the harness wire format (`tools`, `role: "tool"`,
+  SSE `delta.tool_calls`, `finish_reason: "tool_calls"`): the plugin already
+  serializes tools and translates tool-call deltas, so no extra plugin patch is
+  needed for tool support. `tests\smoke.ps1` includes non-streaming and
+  streaming tool-call checks.
 
 ## Performance (reference machine)
 

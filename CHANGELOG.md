@@ -4,6 +4,49 @@ All notable changes to this project are documented in this file.
 The format loosely follows Keep a Changelog and the project uses semantic
 versioning for its own scripts and documentation.
 
+## [0.1.1] - 2026-12-22
+
+### Added
+
+- `server/gemma4_server.py`: canonical Gemma 4 tool calling for
+  `/v1/chat/completions`:
+  - `tools` declarations rendered as `<|tool>declaration:...<tool|>` blocks in
+    the system turn (`enable_thinking` on and off);
+  - assistant `tool_calls` and `role: "tool"` results rendered as
+    `<|tool_call>` / `<|tool_response>` blocks, including the multimodal
+    prompt path;
+  - parsing of `<|tool_call>call:name{...}<tool_call|>` into
+    `message.tool_calls` with JSON arguments and `finish_reason:
+    "tool_calls"`, and SSE `delta.tool_calls` chunks in streaming mode;
+  - generation stops at `<tool_call|>` when `tools` is supplied (normal, MTP
+    and PLD/EAGLE3 decoding), preventing fabricated tool responses;
+  - rendering verified byte-for-byte against Google's Gemma 4
+    `chat_template.jinja` for all 36 tools used by the harness, with and
+    without thinking, tool round-trips and multimodal messages.
+- `tests/smoke.ps1`: non-streaming and streaming tool-call checks with a
+  small `echo` tool.
+- Docs: tool calling sections in `README.md`, `docs/usage.md`,
+  `docs/harness-localforge.md`, `docs/troubleshooting.md` and
+  `integrations/dsh-localforge/README.md`.
+
+### Fixed
+
+- Tool requests were ignored by the server: the `tools` array was dropped,
+  `role: "tool"` messages were skipped, and tool-call output stayed as raw
+  `<|tool_call>...` text in `content` (generation continued into invented
+  `<|tool_response>` text). This affected every tool, including `write`,
+  `edit`, `read`, `pwsh` and `cua_run_code`.
+
+### Verified
+
+- Live tests on Intel Arc A770 16 GB with the current server: non-streaming
+  and streaming `tool_calls` with JSON arguments, a full `pwsh` tool-call ->
+  real result -> answer round-trip, thinking on with tools, the full harness
+  context (~14.2k prompt tokens, 36 tools) ending in `tool_calls`, and
+  `tests/smoke.ps1` (7 checks passed).
+- Tool execution accuracy still depends on the model: with thinking off it
+  may generate imperfect commands or arguments; retry or enable thinking.
+
 ## [0.1.0] - 2026-12-22
 
 First public source release. No binaries, model weights or prebuilt

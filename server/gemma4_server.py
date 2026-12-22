@@ -12,6 +12,9 @@
 #   - default port 1234
 #   - data-folder fallback (cwd) for mtp/ and vision_int8_ov/ when the server
 #     runs from the repository folder while the data lives in -DataDir
+#   - canonical Gemma 4 tool calling: tool declarations in the prompt, tool
+#     call / tool response rendering, <|tool_call> parsing, SSE tool_calls
+#     deltas, finish_reason "tool_calls", stop at <tool_call|>
 r"""OpenAI-compatible OpenVINO GPU server for Gemma 4 26B-A4B Mixed-Ternary + Unmerged LoRA.
 
 Runs on OpenVINO 2026.4.1 GPU plugin + tokenizers (installed by the repository
@@ -25,6 +28,7 @@ Endpoints:
 Features:
   - Native Gemma 4 chat template (<bos><|turn>system\n<|think|>\n...<turn|>\n<|turn>user\n...<turn|>\n<|turn>model\n)
   - Clean channel splitting: <|channel>thought\n...<channel|> -> reasoning_content, final answer -> content
+  - Canonical Gemma 4 tool calling (tools / tool_calls / tool responses, streaming and non-streaming)
   - Optional Prompt Lookup Decoding (--pld): n-gram self-drafting using logits_start=[-K] + safe KV rollback
   - Accurate usage & timing reporting (prompt_tokens, completion_tokens, tok/s)
 """
@@ -37,6 +41,7 @@ import io
 import json
 import math
 import os
+import re
 import sys
 import tempfile
 import threading
@@ -141,39 +146,577 @@ def extract_text_content(content) -> str:
     return str(content)
 
 
-def format_gemma4_prompt(messages: list[dict], enable_thinking: bool = True) -> str:
-    """Render OpenAI chat messages using Gemma 4's canonical turn + thinking prompt format."""
-    out = ["<bos>"]
-    loop_msgs = list(messages or [])
+GEMMA_TOOL_CALL_START = "<|tool_call>"
+GEMMA_TOOL_CALL_END = "<tool_call|>"
+GEMMA_TOOL_STR = '<|"|>'
+_GEMMA_SCHEMA_STD_KEYS = {"description", "type", "properties", "required", "nullable"}
 
-    has_sys = bool(loop_msgs and loop_msgs[0].get("role") in ("system", "developer"))
-    if enable_thinking or has_sys:
-        out.append("<|turn>system\n")
-        if enable_thinking:
-            out.append("<|think|>\n")
-        if has_sys:
-            sys_txt = extract_text_content(loop_msgs[0].get("content")).strip()
-            if sys_txt:
-                out.append(sys_txt)
-            loop_msgs = loop_msgs[1:]
-        out.append("<turn|>\n")
 
-    for msg in loop_msgs:
+def _gemma_type_str(t) -> str:
+    if isinstance(t, (list, tuple)):
+        return "[" + ",".join(GEMMA_TOOL_STR + str(x).upper() + GEMMA_TOOL_STR for x in t) + "]"
+    return GEMMA_TOOL_STR + str(t if t is not None else "").upper() + GEMMA_TOOL_STR
+
+
+def _gemma_format_arg(value, escape_keys: bool = True) -> str:
+    if value is None:
+        return "null"
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        return GEMMA_TOOL_STR + value + GEMMA_TOOL_STR
+    if isinstance(value, dict):
+        parts = []
+        for key in sorted(value.keys(), key=lambda x: str(x)):
+            k = (GEMMA_TOOL_STR + str(key) + GEMMA_TOOL_STR) if escape_keys else str(key)
+            parts.append(k + ":" + _gemma_format_arg(value[key], escape_keys=escape_keys))
+        return "{" + ",".join(parts) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_gemma_format_arg(v, escape_keys=escape_keys) for v in value) + "]"
+    return str(value)
+
+
+def _gemma_format_parameters(properties, required=None, filter_keys: bool = False) -> str:
+    if not isinstance(properties, dict):
+        return ""
+    out = []
+    for key in sorted(properties.keys(), key=lambda x: str(x)):
+        if filter_keys and key in _GEMMA_SCHEMA_STD_KEYS:
+            continue
+        value = properties[key]
+        if not isinstance(value, dict):
+            value = {}
+        parts = []
+
+        def add(s: str) -> None:
+            parts.append(s)
+
+        desc = value.get("description")
+        if desc:
+            add("description:" + _gemma_format_arg(str(desc)))
+        vtype = value.get("type")
+        vtype_u = str(vtype).upper() if vtype is not None else ""
+        if vtype_u == "STRING" and value.get("enum"):
+            add("enum:" + _gemma_format_arg(value.get("enum")))
+        if vtype_u == "ARRAY":
+            items = value.get("items")
+            if isinstance(items, dict) and items:
+                iparts = []
+                for ik in sorted(items.keys(), key=lambda x: str(x)):
+                    iv = items[ik]
+                    if iv is None:
+                        continue
+                    if ik == "properties":
+                        iparts.append("properties:{" + _gemma_format_parameters(iv, items.get("required") or []) + "}")
+                    elif ik == "required":
+                        iparts.append("required:[" + ",".join(GEMMA_TOOL_STR + str(x) + GEMMA_TOOL_STR for x in iv) + "]")
+                    elif ik == "type":
+                        iparts.append("type:" + _gemma_type_str(iv))
+                    else:
+                        iparts.append(str(ik) + ":" + _gemma_format_arg(iv))
+                add("items:{" + ",".join(iparts) + "}")
+        if value.get("nullable"):
+            add("nullable:true")
+        if vtype_u == "OBJECT":
+            props = value.get("properties")
+            if isinstance(props, dict):
+                add("properties:{" + _gemma_format_parameters(props, value.get("required") or []) + "}")
+            elif isinstance(value, dict):
+                add("properties:{" + _gemma_format_parameters(value, value.get("required") or [], filter_keys=True) + "}")
+            req = value.get("required")
+            if req:
+                add("required:[" + ",".join(GEMMA_TOOL_STR + str(x) + GEMMA_TOOL_STR for x in req) + "]")
+        add("type:" + _gemma_type_str(vtype))
+        out.append(str(key) + ":{" + ",".join(parts) + "}")
+    return ",".join(out)
+
+
+def _gemma_format_function_declaration(tool) -> str:
+    if not isinstance(tool, dict):
+        return ""
+    fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+    name = str(fn.get("name") or tool.get("name") or "").strip()
+    if not name:
+        return ""
+    desc = fn.get("description")
+    if desc is None:
+        desc = tool.get("description") or ""
+    out = "<|tool>declaration:" + name + "{description:" + _gemma_format_arg(str(desc))
+    params = fn.get("parameters")
+    if not isinstance(params, dict):
+        params = tool.get("parameters") if isinstance(tool.get("parameters"), dict) else None
+    if params:
+        pparts = []
+        props = params.get("properties")
+        if isinstance(props, dict) and props:
+            pparts.append("properties:{" + _gemma_format_parameters(props, params.get("required") or []) + "}")
+        req = params.get("required")
+        if req:
+            pparts.append("required:[" + ",".join(GEMMA_TOOL_STR + str(x) + GEMMA_TOOL_STR for x in req) + "]")
+        if params.get("type") is not None:
+            pparts.append("type:" + _gemma_type_str(params.get("type")))
+        out += ",parameters:{" + ",".join(pparts) + "}"
+    out += "}<tool|>"
+    return out
+
+
+def _parse_arguments_dict(raw) -> dict:
+    if isinstance(raw, dict):
+        return raw
+    if raw is None:
+        return {}
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return {}
+        try:
+            v = json.loads(s)
+            return v if isinstance(v, dict) else {"value": v}
+        except Exception:
+            return {"value": raw}
+    return {"value": str(raw)}
+
+
+def format_gemma4_tool_call_block(name, arguments) -> str:
+    args = _parse_arguments_dict(arguments)
+    return (
+        GEMMA_TOOL_CALL_START + "call:" + str(name)
+        + _gemma_format_arg(args, escape_keys=False) + GEMMA_TOOL_CALL_END
+    )
+
+
+def format_gemma4_tool_response_block(name, content) -> str:
+    if isinstance(content, dict):
+        return "<|tool_response>response:" + str(name) + _gemma_format_arg(content, escape_keys=False) + "<tool_response|>"
+    return (
+        "<|tool_response>response:" + str(name) + "{value:"
+        + _gemma_format_arg("" if content is None else str(content)) + "}<tool_response|>"
+    )
+
+
+def _gemma_system_block(messages, enable_thinking: bool, tools) -> tuple[str, list[dict]]:
+    loop = list(messages or [])
+    has_sys = bool(loop and loop[0].get("role") in ("system", "developer"))
+    tool_blocks = []
+    if isinstance(tools, list):
+        for t in tools:
+            b = _gemma_format_function_declaration(t)
+            if b:
+                tool_blocks.append(b)
+    if not (enable_thinking or tool_blocks or has_sys):
+        return "", loop
+    parts = ["<|turn>system\n"]
+    if enable_thinking:
+        parts.append("<|think|>\n")
+    if has_sys:
+        txt = extract_text_content(loop[0].get("content")).strip()
+        if txt:
+            parts.append(txt)
+        loop = loop[1:]
+    parts.extend(tool_blocks)
+    parts.append("<turn|>\n")
+    return "".join(parts), loop
+
+
+def _render_gemma4_message_turns(loop_msgs: list[dict]) -> str:
+    out = []
+    call_names: dict[str, str] = {}
+    i = 0
+    n = len(loop_msgs)
+    while i < n:
+        msg = loop_msgs[i]
         role = msg.get("role", "user")
         if role == "tool":
+            tname = msg.get("name") or call_names.get(str(msg.get("tool_call_id") or ""), "unknown")
+            out.append(format_gemma4_tool_response_block(tname, extract_text_content(msg.get("content"))))
+            i += 1
+            continue
+        if role == "assistant":
+            out.append("<|turn>model\n")
+            txt = strip_thinking(extract_text_content(msg.get("content")))
+            if txt:
+                out.append(txt)
+            tcs = msg.get("tool_calls") or []
+            last_name = "unknown"
+            for tc in tcs:
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                if not isinstance(fn, dict):
+                    continue
+                name = str(fn.get("name") or "")
+                if not name:
+                    continue
+                last_name = name
+                out.append(format_gemma4_tool_call_block(name, fn.get("arguments")))
+                if tc.get("id"):
+                    call_names[str(tc.get("id"))] = name
+            j = i + 1
+            while j < n and loop_msgs[j].get("role") == "tool":
+                tmsg = loop_msgs[j]
+                tname = tmsg.get("name") or call_names.get(str(tmsg.get("tool_call_id") or "")) or last_name
+                out.append(format_gemma4_tool_response_block(tname, extract_text_content(tmsg.get("content"))))
+                j += 1
+            out.append("<turn|>\n")
+            i = j
             continue
         g_role = "model" if role == "assistant" else role
         txt = extract_text_content(msg.get("content"))
-        if g_role == "model":
-            txt = strip_thinking(txt)
-        else:
-            txt = txt.strip()
+        txt = txt.strip()
         out.append(f"<|turn>{g_role}\n{txt}<turn|>\n")
+        i += 1
+    return "".join(out)
 
+
+def format_gemma4_prompt(messages: list[dict], enable_thinking: bool = True, tools=None) -> str:
+    """Render OpenAI chat messages using Gemma 4's canonical turn + thinking + tool prompt format."""
+    out = ["<bos>"]
+    sys_block, loop_msgs = _gemma_system_block(messages, enable_thinking, tools)
+    out.append(sys_block)
+    out.append(_render_gemma4_message_turns(loop_msgs))
     out.append("<|turn>model\n")
     if not enable_thinking:
         out.append("<|channel>thought\n<channel|>")
     return "".join(out)
+
+
+def _parse_quoted_string_at(s: str, pos: int) -> tuple[str, int]:
+    quote = s[pos]
+    i = pos + 1
+    n = len(s)
+    out = []
+    while i < n:
+        ch = s[i]
+        if ch == "\\" and i + 1 < n:
+            nxt = s[i + 1]
+            if nxt == "n":
+                out.append("\n")
+                i += 2
+            elif nxt == "t":
+                out.append("\t")
+                i += 2
+            elif nxt == "r":
+                out.append("\r")
+                i += 2
+            elif nxt in ('"', "'", "\\", "/"):
+                out.append(nxt)
+                i += 2
+            elif nxt == "u" and i + 5 < n:
+                try:
+                    out.append(chr(int(s[i + 2:i + 6], 16)))
+                    i += 6
+                except ValueError:
+                    out.append(nxt)
+                    i += 2
+            else:
+                out.append(nxt)
+                i += 2
+            continue
+        if ch == quote:
+            return "".join(out), i + 1
+        out.append(ch)
+        i += 1
+    raise ValueError("unterminated string")
+
+
+class _GemmaArgsParser:
+    def __init__(self, s: str):
+        self.s = s
+        self.i = 0
+        self.n = len(s)
+
+    def _skip_ws(self) -> None:
+        while self.i < self.n and self.s[self.i].isspace():
+            self.i += 1
+
+    def parse(self):
+        self._skip_ws()
+        val = self.parse_value()
+        self._skip_ws()
+        if self.i != self.n:
+            raise ValueError("trailing characters")
+        return val
+
+    def parse_key(self) -> str:
+        self._skip_ws()
+        s = self.s
+        if s.startswith(GEMMA_TOOL_STR, self.i):
+            end = s.find(GEMMA_TOOL_STR, self.i + len(GEMMA_TOOL_STR))
+            if end < 0:
+                raise ValueError("unterminated key")
+            key = s[self.i + len(GEMMA_TOOL_STR):end]
+            self.i = end + len(GEMMA_TOOL_STR)
+            return key
+        if self.i < self.n and s[self.i] in ('"', "'"):
+            key, self.i = _parse_quoted_string_at(s, self.i)
+            return key
+        start = self.i
+        while self.i < self.n and (s[self.i].isalnum() or s[self.i] in "_-."):
+            self.i += 1
+        if self.i == start:
+            raise ValueError("invalid key")
+        return s[start:self.i]
+
+    def parse_object(self) -> dict:
+        if self.i >= self.n or self.s[self.i] != "{":
+            raise ValueError("expected {")
+        self.i += 1
+        d = {}
+        self._skip_ws()
+        if self.i < self.n and self.s[self.i] == "}":
+            self.i += 1
+            return d
+        while True:
+            key = self.parse_key()
+            self._skip_ws()
+            if self.i >= self.n or self.s[self.i] != ":":
+                raise ValueError("expected :")
+            self.i += 1
+            val = self.parse_value()
+            d[key] = val
+            self._skip_ws()
+            if self.i >= self.n:
+                raise ValueError("unterminated object")
+            c = self.s[self.i]
+            if c == ",":
+                self.i += 1
+                continue
+            if c == "}":
+                self.i += 1
+                return d
+            raise ValueError("expected , or }")
+
+    def parse_array(self) -> list:
+        if self.i >= self.n or self.s[self.i] != "[":
+            raise ValueError("expected [")
+        self.i += 1
+        arr = []
+        self._skip_ws()
+        if self.i < self.n and self.s[self.i] == "]":
+            self.i += 1
+            return arr
+        while True:
+            arr.append(self.parse_value())
+            self._skip_ws()
+            if self.i >= self.n:
+                raise ValueError("unterminated array")
+            c = self.s[self.i]
+            if c == ",":
+                self.i += 1
+                continue
+            if c == "]":
+                self.i += 1
+                return arr
+            raise ValueError("expected , or ]")
+
+    def parse_value(self):
+        self._skip_ws()
+        if self.i >= self.n:
+            raise ValueError("unexpected end")
+        s = self.s
+        if s.startswith(GEMMA_TOOL_STR, self.i):
+            end = s.find(GEMMA_TOOL_STR, self.i + len(GEMMA_TOOL_STR))
+            if end < 0:
+                raise ValueError("unterminated string")
+            val = s[self.i + len(GEMMA_TOOL_STR):end]
+            self.i = end + len(GEMMA_TOOL_STR)
+            return val
+        c = s[self.i]
+        if c == "{":
+            return self.parse_object()
+        if c == "[":
+            return self.parse_array()
+        if c in ('"', "'"):
+            val, self.i = _parse_quoted_string_at(s, self.i)
+            return val
+        start = self.i
+        while self.i < self.n and s[self.i] not in ",}]":
+            self.i += 1
+        tok = s[start:self.i].strip()
+        if tok == "true":
+            return True
+        if tok == "false":
+            return False
+        if tok == "null":
+            return None
+        if re.fullmatch(r"-?\d+", tok):
+            return int(tok)
+        if re.fullmatch(r"-?\d+\.\d+([eE][+-]?\d+)?", tok) or re.fullmatch(r"-?\d+[eE][+-]?\d+", tok):
+            return float(tok)
+        return tok
+
+
+def parse_gemma4_tool_call_at(text: str, pos: int = 0):
+    """Parse `call:name{args}<tool_call|>` starting at pos. Returns (call_dict, new_pos) or (None, pos)."""
+    n = len(text)
+    i = pos
+    while i < n and text[i].isspace():
+        i += 1
+    if text.startswith("call", i):
+        j = i + 4
+        if j < n and (text[j].isspace() or text[j] == ":"):
+            i = j
+            while i < n and text[i].isspace():
+                i += 1
+            if i < n and text[i] == ":":
+                i += 1
+                while i < n and text[i].isspace():
+                    i += 1
+    m = re.match(r"[A-Za-z_][A-Za-z0-9_.\-]*", text[i:])
+    if not m:
+        return None, pos
+    name = m.group(0)
+    i += len(name)
+    while i < n and text[i].isspace():
+        i += 1
+    if i >= n or text[i] != "{":
+        return None, pos
+    obj_start = i
+    depth = 0
+    while i < n:
+        if text.startswith(GEMMA_TOOL_STR, i):
+            end = text.find(GEMMA_TOOL_STR, i + len(GEMMA_TOOL_STR))
+            if end < 0:
+                return None, pos
+            i = end + len(GEMMA_TOOL_STR)
+            continue
+        ch = text[i]
+        if ch in ('"', "'"):
+            try:
+                _, i = _parse_quoted_string_at(text, i)
+            except ValueError:
+                return None, pos
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                i += 1
+                break
+        i += 1
+    else:
+        return None, pos
+    args_str = text[obj_start:i]
+    try:
+        args = _GemmaArgsParser(args_str).parse()
+        if not isinstance(args, dict):
+            args = {"value": args}
+    except Exception:
+        try:
+            args = json.loads(args_str)
+            if not isinstance(args, dict):
+                args = {"value": args}
+        except Exception:
+            return None, pos
+    j = i
+    while j < n and text[j].isspace():
+        j += 1
+    if text.startswith(GEMMA_TOOL_CALL_END, j):
+        j += len(GEMMA_TOOL_CALL_END)
+    else:
+        j = i
+    return {"name": name, "arguments": json.dumps(args, ensure_ascii=False, separators=(",", ":"))}, j
+
+
+def extract_gemma4_tool_calls(text: str, enabled: bool = True) -> tuple[str, list[dict]]:
+    if not enabled or GEMMA_TOOL_CALL_START not in text:
+        return text, []
+    out = []
+    calls = []
+    i = 0
+    n = len(text)
+    while i < n:
+        idx = text.find(GEMMA_TOOL_CALL_START, i)
+        if idx < 0:
+            out.append(text[i:])
+            break
+        out.append(text[i:idx])
+        parsed, newpos = parse_gemma4_tool_call_at(text, idx + len(GEMMA_TOOL_CALL_START))
+        if parsed is None:
+            out.append(GEMMA_TOOL_CALL_START)
+            i = idx + len(GEMMA_TOOL_CALL_START)
+        else:
+            calls.append(parsed)
+            i = newpos
+    return "".join(out).strip(), calls
+
+
+class Gemma4ToolStreamFilter:
+    """Incremental splitter for visible Gemma 4 content into text and `<|tool_call>` blocks."""
+
+    def __init__(self, enabled: bool = True):
+        self.enabled = bool(enabled)
+        self.buf = ""
+        self.in_call = False
+
+    def feed(self, text: str) -> list[tuple[str, object]]:
+        if not self.enabled:
+            return [("content", text)] if text else []
+        if text:
+            self.buf += text
+        return self._drain(False)
+
+    def finish(self) -> list[tuple[str, object]]:
+        if not self.enabled:
+            return []
+        return self._drain(True)
+
+    def _drain(self, final: bool) -> list[tuple[str, object]]:
+        events: list[tuple[str, object]] = []
+        while True:
+            if not self.in_call:
+                idx = self.buf.find(GEMMA_TOOL_CALL_START)
+                if idx >= 0:
+                    if idx > 0:
+                        events.append(("content", self.buf[:idx]))
+                    self.buf = self.buf[idx + len(GEMMA_TOOL_CALL_START):]
+                    self.in_call = True
+                    continue
+                if final:
+                    if self.buf:
+                        events.append(("content", self.buf))
+                    self.buf = ""
+                    break
+                keep = 0
+                maxk = min(len(self.buf), len(GEMMA_TOOL_CALL_START) - 1)
+                for k in range(maxk, 0, -1):
+                    if GEMMA_TOOL_CALL_START.startswith(self.buf[-k:]):
+                        keep = k
+                        break
+                if keep:
+                    emit = self.buf[:-keep]
+                    self.buf = self.buf[-keep:]
+                else:
+                    emit = self.buf
+                    self.buf = ""
+                if emit:
+                    events.append(("content", emit))
+                break
+            end_idx = self.buf.find(GEMMA_TOOL_CALL_END)
+            if end_idx >= 0:
+                body = self.buf[:end_idx]
+                self.buf = self.buf[end_idx + len(GEMMA_TOOL_CALL_END):]
+                self.in_call = False
+                parsed, _ = parse_gemma4_tool_call_at(body, 0)
+                if parsed is not None:
+                    events.append(("tool_call", parsed))
+                else:
+                    events.append(("content", GEMMA_TOOL_CALL_START + body + GEMMA_TOOL_CALL_END))
+                continue
+            if final:
+                body = self.buf
+                self.buf = ""
+                self.in_call = False
+                parsed, endpos = parse_gemma4_tool_call_at(body, 0)
+                if parsed is not None:
+                    events.append(("tool_call", parsed))
+                    self.buf = body[endpos:]
+                    continue
+                events.append(("content", GEMMA_TOOL_CALL_START + body))
+                break
+            break
+        return events
 
 
 def split_gemma4_channels(text: str) -> tuple[bool, str, str]:
@@ -1210,7 +1753,7 @@ def build_gemma4_multimodal_inputs(
     Returns (prompt_ids, vision_spans [(start_idx, embeds_f32 [N, 2816])], vision_stats).
     """
     if not messages_have_media(messages):
-        prompt = format_gemma4_prompt(messages, enable_thinking=enable_thinking)
+        prompt = format_gemma4_prompt(messages, enable_thinking=enable_thinking, tools=req_body.get("tools") or [])
         return tok.encode(prompt, add_special_tokens=False).ids, [], {}
 
     if vision_enc is None:
@@ -1232,9 +1775,17 @@ def build_gemma4_multimodal_inputs(
     n_video_frames = 0
     n_vision_tokens = 0
 
+    tools = req_body.get("tools") or []
     loop_msgs = list(messages or [])
+    call_names: dict[str, str] = {}
     has_sys = bool(loop_msgs and loop_msgs[0].get("role") in ("system", "developer"))
-    if enable_thinking or has_sys:
+    tool_blocks = []
+    if isinstance(tools, list):
+        for t in tools:
+            tb = _gemma_format_function_declaration(t)
+            if tb:
+                tool_blocks.append(tb)
+    if enable_thinking or tool_blocks or has_sys:
         sys_parts = ["<|turn>system\n"]
         if enable_thinking:
             sys_parts.append("<|think|>\n")
@@ -1243,12 +1794,47 @@ def build_gemma4_multimodal_inputs(
             if sys_txt:
                 sys_parts.append(sys_txt)
             loop_msgs = loop_msgs[1:]
+        sys_parts.extend(tool_blocks)
         sys_parts.append("<turn|>\n")
         ids.extend(_enc("".join(sys_parts)))
 
-    for msg in loop_msgs:
+    mi_idx = 0
+    n_msgs = len(loop_msgs)
+    while mi_idx < n_msgs:
+        msg = loop_msgs[mi_idx]
         role = msg.get("role", "user")
         if role == "tool":
+            tname = msg.get("name") or call_names.get(str(msg.get("tool_call_id") or ""), "unknown")
+            ids.extend(_enc(format_gemma4_tool_response_block(tname, extract_text_content(msg.get("content")))))
+            mi_idx += 1
+            continue
+        if role == "assistant":
+            ids.extend(_enc("<|turn>model\n"))
+            atxt = strip_thinking(extract_text_content(msg.get("content")))
+            if atxt:
+                ids.extend(_enc(atxt))
+            last_name = "unknown"
+            for tc in (msg.get("tool_calls") or []):
+                if not isinstance(tc, dict):
+                    continue
+                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                if not isinstance(fn, dict):
+                    continue
+                aname = str(fn.get("name") or "")
+                if not aname:
+                    continue
+                last_name = aname
+                ids.extend(_enc(format_gemma4_tool_call_block(aname, fn.get("arguments"))))
+                if tc.get("id"):
+                    call_names[str(tc.get("id"))] = aname
+            mj = mi_idx + 1
+            while mj < n_msgs and loop_msgs[mj].get("role") == "tool":
+                tmsg = loop_msgs[mj]
+                tname = tmsg.get("name") or call_names.get(str(tmsg.get("tool_call_id") or "")) or last_name
+                ids.extend(_enc(format_gemma4_tool_response_block(tname, extract_text_content(tmsg.get("content")))))
+                mj += 1
+            ids.extend(_enc("<turn|>\n"))
+            mi_idx = mj
             continue
         g_role = "model" if role == "assistant" else role
         content = msg.get("content")
@@ -1326,6 +1912,7 @@ def build_gemma4_multimodal_inputs(
                 ids.extend(_enc(txt))
 
         ids.extend(_enc("<turn|>\n"))
+        mi_idx += 1
 
     ids.extend(_enc("<|turn>model\n"))
     if not enable_thinking:
@@ -1968,6 +2555,10 @@ class Gemma4Server:
         self.rng = np.random.default_rng(args.seed)
         self.think_end_ids = tok.encode(THINK_END_TAG, add_special_tokens=False).ids
         self._think_end_single = self.think_end_ids[0] if len(self.think_end_ids) == 1 else None
+        try:
+            self.tool_call_end_ids = set(tok.encode(GEMMA_TOOL_CALL_END, add_special_tokens=False).ids)
+        except Exception:
+            self.tool_call_end_ids = set()
         # Precompute token IDs containing markdown code fences (```) for O(1) code-only PLD gating
         self._code_fence_toggles: dict[int, int] = {}
         try:
@@ -2095,13 +2686,16 @@ class Gemma4Server:
         bonus = sample_token(logits_batch[len(draft)], running_hist, params, self.rng)
         return accepted, bonus
 
-    def generate_chat(self, body: dict, emit_delta=None) -> dict:
+    def generate_chat(self, body: dict, emit_delta=None, emit_tool_call=None) -> dict:
         """Run chat completion generation.
 
         emit_delta(field, text) is called for SSE streaming where field is 'reasoning_content' or 'content'.
+        emit_tool_call(call) is called for SSE tool-call deltas (OpenAI `delta.tool_calls` entry).
         Returns complete OpenAI chat completion response dict + timings.
         """
         messages = body.get("messages") or []
+        req_tools = body.get("tools") or []
+        tools_enabled = bool(req_tools)
         enable_thinking = self._resolve_thinking(body)
         prompt_ids, vision_spans, vision_stats = build_gemma4_multimodal_inputs(
             messages, self.tok, enable_thinking, getattr(self.eng, "vision", None), body
@@ -2129,6 +2723,35 @@ class Gemma4Server:
             "sent_r": 0,
             "sent_c": 0,
         }
+        tool_filter = Gemma4ToolStreamFilter(enabled=tools_enabled)
+        stream_tool_calls: list[dict] = []
+
+        def handle_filter_events(events) -> None:
+            for kind, payload in events:
+                if kind == "content":
+                    if payload:
+                        emit_delta("content", payload)
+                elif kind == "tool_call":
+                    call = {
+                        "id": "call_" + uuid.uuid4().hex[:24],
+                        "type": "function",
+                        "function": {
+                            "name": payload["name"],
+                            "arguments": payload["arguments"],
+                        },
+                    }
+                    idx = len(stream_tool_calls)
+                    stream_tool_calls.append(call)
+                    if emit_tool_call is not None:
+                        emit_tool_call({"index": idx, **call})
+
+        def emit_visible_delta(delta_text: str) -> None:
+            if not delta_text:
+                return
+            if tools_enabled:
+                handle_filter_events(tool_filter.feed(delta_text))
+            else:
+                emit_delta("content", delta_text)
 
         def flush_stream(cur_text: str):
             if emit_delta is None:
@@ -2142,7 +2765,7 @@ class Gemma4Server:
                     stream_state["sent_r"] = len(r_txt)
                 stream_state["think_closed"] = True
                 if len(c_txt) > stream_state["sent_c"]:
-                    emit_delta("content", c_txt[stream_state["sent_c"]:])
+                    emit_visible_delta(c_txt[stream_state["sent_c"]:])
                     stream_state["sent_c"] = len(c_txt)
             elif enable_thinking:
                 # Hold back potential prefix of "<|channel>thought\n" or "<channel|>"
@@ -2154,7 +2777,7 @@ class Gemma4Server:
                     stream_state["sent_r"] = safe_end
             else:
                 if len(c_txt) > stream_state["sent_c"]:
-                    emit_delta("content", c_txt[stream_state["sent_c"]:])
+                    emit_visible_delta(c_txt[stream_state["sent_c"]:])
                     stream_state["sent_c"] = len(c_txt)
 
         pld_hits = 0
@@ -2209,8 +2832,18 @@ class Gemma4Server:
                 elif tok_id in fence_toggles:
                     in_code_block = not in_code_block
 
+            tool_stop_ids = self.tool_call_end_ids if tools_enabled else set()
             cur_tok = sample_token(lg, hist, body, self.rng)
             while len(gen) < max_tokens:
+                if cur_tok in tool_stop_ids:
+                    gen.append(cur_tok)
+                    hist.append(cur_tok)
+                    _mark_think_closed(cur_tok)
+                    finish_reason = "stop"
+                    if need_per_tok_decode:
+                        text = self.tok.decode(gen, skip_special_tokens=False)
+                        flush_stream(text)
+                    break
                 if cur_tok in EOS_IDS:
                     finish_reason = "stop"
                     break
@@ -2342,6 +2975,10 @@ class Gemma4Server:
                             hist.append(t_acc)
                             self.eng._cached_ids.append(t_acc)
                             _mark_think_closed(t_acc)
+                            if t_acc in tool_stop_ids:
+                                finish_reason = "stop"
+                                hit_stop_or_eos = True
+                                break
                             if len(gen) >= max_tokens:
                                 hit_stop_or_eos = True
                                 break
@@ -2403,10 +3040,15 @@ class Gemma4Server:
                     else:
                         e3_accepted += len(acc_toks)
 
+                    hit_tool_end = False
                     for t_acc in acc_toks:
                         gen.append(t_acc)
                         hist.append(t_acc)
                         _mark_think_closed(t_acc)
+                        if t_acc in tool_stop_ids:
+                            finish_reason = "stop"
+                            hit_tool_end = True
+                            break
                     if len(acc_toks) < len(draft):
                         target_pos = pos_before + 1 + len(acc_toks)
                         self.eng.rollback_kv(target_pos, hist)
@@ -2417,7 +3059,7 @@ class Gemma4Server:
                     if need_per_tok_decode:
                         text = self.tok.decode(gen, skip_special_tokens=False)
                         flush_stream(text)
-                    if len(gen) >= max_tokens:
+                    if hit_tool_end or len(gen) >= max_tokens:
                         break
                     cur_tok = next_tok
                 else:
@@ -2437,13 +3079,35 @@ class Gemma4Server:
                 if len(reasoning) > stream_state["sent_r"]:
                     emit_delta("reasoning_content", reasoning[stream_state["sent_r"]:])
                 if len(content) > stream_state["sent_c"]:
-                    emit_delta("content", content[stream_state["sent_c"]:])
+                    emit_visible_delta(content[stream_state["sent_c"]:])
+                    stream_state["sent_c"] = len(content)
             elif enable_thinking:
                 if len(content) > stream_state["sent_r"]:
                     emit_delta("reasoning_content", content[stream_state["sent_r"]:])
+                    stream_state["sent_r"] = len(content)
             else:
                 if len(content) > stream_state["sent_c"]:
-                    emit_delta("content", content[stream_state["sent_c"]:])
+                    emit_visible_delta(content[stream_state["sent_c"]:])
+                    stream_state["sent_c"] = len(content)
+            if tools_enabled:
+                handle_filter_events(tool_filter.finish())
+
+        visible_content = content
+        parsed_calls: list[dict] = []
+        if emit_delta is None and tools_enabled:
+            visible_content, parsed_calls = extract_gemma4_tool_calls(content, enabled=True)
+        wire_tool_calls = [
+            {
+                "id": "call_" + uuid.uuid4().hex[:24],
+                "type": "function",
+                "function": {"name": c["name"], "arguments": c["arguments"]},
+            }
+            for c in parsed_calls
+        ]
+        if emit_delta is not None and stream_tool_calls and finish_reason == "stop":
+            finish_reason = "tool_calls"
+        if wire_tool_calls and finish_reason == "stop":
+            finish_reason = "tool_calls"
 
         prefill_ms = (t1 - t0) * 1e3
         decode_ms = max((t2 - t1) * 1e3, 1e-3)
@@ -2452,11 +3116,14 @@ class Gemma4Server:
         tok_per_s = n_gen / (decode_ms / 1e3) if n_gen > 0 else 0.0
 
         if closed:
-            msg_obj: dict = {"role": "assistant", "content": content, "reasoning_content": reasoning}
+            msg_obj: dict = {"role": "assistant", "content": visible_content, "reasoning_content": reasoning}
         elif enable_thinking:
             msg_obj = {"role": "assistant", "content": "", "reasoning_content": content}
         else:
-            msg_obj = {"role": "assistant", "content": content}
+            msg_obj = {"role": "assistant", "content": visible_content}
+        if wire_tool_calls:
+            msg_obj["content"] = visible_content
+            msg_obj["tool_calls"] = wire_tool_calls
 
         timings = {
             "prompt_n": len(prompt_ids),
@@ -2994,8 +3661,24 @@ def make_handler(srv: Gemma4Server):
                     }
                 )
 
+            def emit_tool_call(call: dict):
+                nonlocal sent_role
+                delta = {"tool_calls": [call]}
+                if not sent_role:
+                    delta["role"] = "assistant"
+                    sent_role = True
+                write_sse(
+                    {
+                        "id": cid,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": srv.args.model_id,
+                        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                    }
+                )
+
             try:
-                fin = srv.generate_chat(body, emit_delta=emit_delta)
+                fin = srv.generate_chat(body, emit_delta=emit_delta, emit_tool_call=emit_tool_call)
                 write_sse(
                     {
                         "id": cid,

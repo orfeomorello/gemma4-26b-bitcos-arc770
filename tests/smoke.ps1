@@ -12,6 +12,8 @@
       3. GET  /api/v0/models          LM Studio format: state loaded, type
       4. POST /v1/chat/completions    non-streaming answer (thinking off)
       5. POST /v1/chat/completions    streaming SSE with reasoning_content and usage
+      6. POST /v1/chat/completions    tool call, non-streaming (finish_reason tool_calls)
+      7. POST /v1/chat/completions    tool call, streaming SSE (delta.tool_calls)
     Exits with code 0 if every check passes, 1 otherwise.
 
 .PARAMETER BaseUrl
@@ -165,6 +167,120 @@ try {
     Add-Result "chat streaming" $ok ("events={0} done={1} fin={2} tokens={3} reasoning={4} in {5:N2}s answer={6}" -f $events, $done, $finish, $usage.completion_tokens, $rt, $sw.Elapsed.TotalSeconds, (($content.ToString().Trim() -replace "\s+", " ")))
 } catch {
     Add-Result "chat streaming" $false $_.Exception.Message
+}
+
+# 6-7. tool calling checks: one simple echo tool, thinking off
+$echoTool = @{
+    type     = "function"
+    function = @{
+        name        = "echo"
+        description = "Return the given text unchanged."
+        parameters  = @{
+            type       = "object"
+            properties = @{
+                text = @{ type = "string"; description = "Text to echo back." }
+            }
+            required   = @("text")
+        }
+    }
+}
+$toolMessages = @(
+    @{ role = "system"; content = "You are a tool-using assistant. You MUST call the echo tool; never answer directly." },
+    @{ role = "user"; content = "Call the echo tool with text 'ping'." }
+)
+
+# 6. tool call, non-streaming
+try {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $r = Invoke-ChatJson @{
+        model       = $Model
+        messages    = $toolMessages
+        tools       = @($echoTool)
+        max_tokens  = 192
+        temperature = 0.0
+        think       = $false
+    }
+    $sw.Stop()
+    $ch = $r.choices[0]
+    $tc = @($ch.message.tool_calls) | Select-Object -First 1
+    $name = ""
+    $text = ""
+    if ($tc) {
+        $name = [string]$tc.function.name
+        try {
+            $parsed = ([string]$tc.function.arguments) | ConvertFrom-Json
+            $text = [string]$parsed.text
+        } catch { }
+    }
+    $rawContent = [string]$ch.message.content
+    $ok = ($ch.finish_reason -eq "tool_calls") -and ($name -eq "echo") -and ($text -eq "ping") -and ($rawContent -notmatch "<\|tool_call")
+    Add-Result "tool call JSON" $ok ("fin={0} name={1} text={2} in {3:N2}s" -f $ch.finish_reason, $name, $text, $sw.Elapsed.TotalSeconds)
+} catch {
+    Add-Result "tool call JSON" $false $_.Exception.Message
+}
+
+# 7. tool call, streaming SSE
+try {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $body = @{
+        model          = $Model
+        messages       = $toolMessages
+        tools          = @($echoTool)
+        max_tokens     = 192
+        temperature    = 0.0
+        think          = $false
+        stream         = $true
+        stream_options = @{ include_usage = $true }
+    } | ConvertTo-Json -Depth 12
+    $req = [System.Net.HttpWebRequest]::Create("$BaseUrl/v1/chat/completions")
+    $req.Method = "POST"
+    $req.ContentType = "application/json; charset=utf-8"
+    $req.Timeout = $TimeoutSec * 1000
+    $req.ReadWriteTimeout = $TimeoutSec * 1000
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+    $req.ContentLength = $bytes.Length
+    $rs = $req.GetRequestStream(); $rs.Write($bytes, 0, $bytes.Length); $rs.Close()
+    $resp = $req.GetResponse()
+    $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+    $raw = $sr.ReadToEnd()
+    $sr.Close(); $resp.Close()
+    $sw.Stop()
+
+    $finish = $null
+    $done = $false
+    $content = New-Object System.Text.StringBuilder
+    $calls = @{}
+    foreach ($line in ($raw -split "`n")) {
+        $l = $line.Trim()
+        if (-not $l.StartsWith("data:")) { continue }
+        $p = $l.Substring(5).Trim()
+        if ($p -eq "[DONE]") { $done = $true; continue }
+        $ev = $p | ConvertFrom-Json
+        $c = @($ev.choices) | Select-Object -First 1
+        if (-not $c) { continue }
+        if ($c.delta.content) { [void]$content.Append([string]$c.delta.content) }
+        foreach ($d in @($c.delta.tool_calls)) {
+            if (-not $d) { continue }
+            $key = [string]$d.index
+            if (-not $calls.ContainsKey($key)) { $calls[$key] = @{ name = ""; arguments = "" } }
+            if ($d.function.name) { $calls[$key].name += [string]$d.function.name }
+            if ($d.function.arguments) { $calls[$key].arguments += [string]$d.function.arguments }
+        }
+        if ($c.finish_reason) { $finish = [string]$c.finish_reason }
+    }
+    $name = ""
+    $text = ""
+    if ($calls.ContainsKey("0")) {
+        $name = [string]$calls["0"].name
+        try {
+            $parsed = ([string]$calls["0"].arguments) | ConvertFrom-Json
+            $text = [string]$parsed.text
+        } catch { }
+    }
+    $ok = $done -and ($finish -eq "tool_calls") -and ($name -eq "echo") -and ($text -eq "ping") -and ($content.ToString() -notmatch "<\|tool_call")
+    Add-Result "tool call streaming" $ok ("fin={0} name={1} text={2} in {3:N2}s" -f $finish, $name, $text, $sw.Elapsed.TotalSeconds)
+} catch {
+    Add-Result "tool call streaming" $false $_.Exception.Message
 }
 
 $failed = @($script:Results | Where-Object { -not $_.Ok }).Count

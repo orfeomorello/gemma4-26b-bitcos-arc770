@@ -68,8 +68,18 @@ The server exposes:
   the model again;
 - `reasoning_content` separated from `content`,
   `usage.completion_tokens_details.reasoning_tokens`, and
-  `think_budget` / `enable_thinking` / `reasoning_effort` handling.
+  `think_budget` / `enable_thinking` / `reasoning_effort` handling;
+- canonical Gemma 4 tool calling: `tools` declarations in the prompt,
+  `tool_calls` and `role: "tool"` round-trips, SSE `delta.tool_calls` and
+  `finish_reason: "tool_calls"`, with generation stopped at `<tool_call|>`.
 
-The server does not implement `tools` / `tool_calls`: the `tools` array is
-ignored, so the harness can chat with the model but its tools are not executed
-by it.
+The plugin already serializes `tools` and translates `delta.tool_calls`, so
+tool calling works without additional plugin changes. Tested with the full
+36-tool harness context (~14.2k prompt tokens) and with a complete
+tool-call -> tool-result -> answer round-trip. `tests\smoke.ps1` includes
+non-streaming and streaming tool-call checks.
+
+The server returns tool calls; the harness executes the tools. With thinking
+off the model can generate imperfect arguments (for example wrong PowerShell
+property names); the call is still delivered and the harness reports the tool
+error, so the model can retry.

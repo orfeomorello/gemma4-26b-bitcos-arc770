@@ -123,11 +123,27 @@ Non-integer values (for example `"abc"` or `1.5`) return HTTP 400, or an SSE
 Use the updated profile override (`maxTokens: 16384`) and the patched
 dsh-localforge; see `docs/harness-localforge.md`.
 
-### Tool calls are not executed
+### Tool calls appear as raw `<|tool_call>` text or are not executed
 
-The server does not implement `tools` / `tool_calls`; the `tools` array is
-ignored. Use the model for chat, coding assistance without tool execution, or
-other servers for tool calling.
+The server version in this repository implements `tools` / `tool_calls`. If
+the harness shows the model printing `<|tool_call>call:...` as plain text and
+nothing is executed, an older `gemma4_server.py` (without tool support) is
+probably running: it ignored `tools`, dropped `role: "tool"` messages and did
+not parse tool-call blocks. Update `server\gemma4_server.py` (and the copy in
+the data folder if you run the server from there), restart the server and
+check with `.\tests\smoke.ps1`, which includes non-streaming and streaming
+tool-call checks.
+
+In the server log the request ends with `fin=tool_calls`; clients receive
+`message.tool_calls` (JSON) or SSE `delta.tool_calls`, then send the result
+back as a `role: "tool"` message.
+
+If the tool is called but fails or the arguments look wrong (for example a
+non-existent PowerShell property or cmdlet), the server side is working: the
+model generated imperfect arguments. Retry the request or enable thinking
+(`--think on` or `enable_thinking: true`); with thinking off reasoning quality
+is lower. The raw `<|tool_call>` text never reaches the harness when the
+current server is running.
 
 ## Setup and download
 

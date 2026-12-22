@@ -84,14 +84,23 @@ OpenAI-compatible on `http://127.0.0.1:1234`:
 - `GET /api/v0/models` - LM Studio-compatible model list (`state: loaded`)
 - `POST /v1/chat/completions` - JSON and SSE streaming; supports `think`,
   `enable_thinking`, `reasoning_effort`, `think_budget`, `stop`,
-  `max_tokens` / `max_completion_tokens`; separates `reasoning_content` from
+  `max_tokens` / `max_completion_tokens` and OpenAI-style tool calling
+  (`tools`, `tool_calls`, `role: "tool"`); separates `reasoning_content` from
   `content` and reports `usage.completion_tokens_details.reasoning_tokens`
 - `POST /completion` - raw prompt endpoint (llama-server style)
 - `POST /tokenize`
 
 Thinking budgets are adaptive by default and explicit positive budgets are
 clamped to leave room for the answer. See `docs/usage.md` for details and
-examples. Tool calling (`tools` / `tool_calls`) is not implemented.
+examples.
+
+Tool calling follows the canonical Gemma 4 chat template (rendering verified
+byte-for-byte against Google's `chat_template.jinja`): tool declarations and
+round-trips are placed in the prompt, `<|tool_call>...</tool_call|>` output is
+parsed into `tool_calls` wire format, and generation stops at `<tool_call|>`
+when tools are supplied. The server returns tool calls; the client executes
+the tools and sends the results back as `role: "tool"` messages. Accuracy of
+the generated arguments depends on the model and improves with thinking on.
 
 ## Tested with
 
@@ -110,6 +119,13 @@ Validation performed on 21-22 December 2026:
   (HTTP 400 for invalid `think_budget`), streaming/non-streaming equivalence.
 - Harness: multi-turn session with `maxTokens: 16384` and `contextWindow:
   262144`, turns completed without token-limit truncation.
+- Tool calling: canonical prompt rendering matched Google's
+  `chat_template.jinja` byte-for-byte for all 36 tools used by the harness
+  (thinking on/off, tool declarations, tool calls, tool responses and
+  multimodal messages). Live tests covered non-streaming and SSE tool calls,
+  a full `tool_calls` -> `role: "tool"` round-trip with real command output,
+  thinking on with tools, and the full harness context (~14.2k prompt tokens)
+  ending with `finish_reason: "tool_calls"`.
 - Warm cache: `cache_mtp_vis` reused on restart, generation ~90-110 tok/s.
 
 ## Documentation
