@@ -105,6 +105,33 @@ personal paths or secrets.
    completes without "Output token limit reached"; server log lines show
    `fin = stop` and `think=N/10923` for `max_tokens=16384`.
 
+## Checking that Off really disables thinking
+
+The composer's model menu lists `Default` before the reasoning levels when the
+model declares no default effort. `Default` means "send no reasoning control",
+so the server keeps its startup `--think on` behavior and thinking stays on.
+Pick `Off` explicitly (the selector then shows `<model> - Off`): the plugin
+sends `enable_thinking: false` and the server ends the model turn with an empty
+`<|channel>thought<channel|>` block.
+
+How to verify:
+
+- Server log: with thinking off the line has `think_closed=True` and no
+  `think=N/<limit>` part; SSE deltas contain only `content`, with no
+  `reasoning_content` chunks and no `reasoning_tokens` in `usage`.
+- Session log: the `request/header` event for a step started with `Off` has
+  `"reasoningEffort":"none"` in `config`. If `reasoningEffort` is absent, the
+  step used `Default` (thinking on).
+- The choice applies to the next step; reasoning blocks already stored in the
+  transcript for earlier turns remain visible as history. Selecting a level
+  also saves it as the default for new sessions (`agent-default-model` in the
+  profile patch), selecting `Default` removes it.
+
+Tested against the server with non-streaming and streaming requests, with and
+without the harness system prompt: `enable_thinking: false`, `think: false`
+and `reasoning_effort: "none"` all return no `reasoning_content` and no
+reasoning tokens.
+
 ## Known limitations
 
 - The server does not implement `tools` / `tool_calls`: the `tools` array is
