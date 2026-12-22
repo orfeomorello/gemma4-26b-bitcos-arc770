@@ -1,0 +1,22 @@
+# Example DeepSeek Harness profile patch for the local Gemma 4 server.
+# Place these entries in your profile patch layer (for example
+# <profile>/cordis.patch.yml) and keep your existing entries.
+#
+# Tested with:
+#   DeepSeek Harness 0.3.0-rc.3
+#   dsh-localforge 0.1.5 (with the local patches described in README.md)
+#   server: scripts\start_gemma4_server.bat or scripts\gemma4.ps1 -Action start
+- id: llm-localforge
+  disabled: false
+  config:
+    defaultContextWindow: 262144
+    defaultMaxTokens: 16384
+    models:
+      - id: gemma-4-26b-a4b-ternary-ov
+        contextWindow: 262144
+        maxTokens: 16384
+        vision: true
+- id: agent-default-model
+  config:
+    provider: localforge
+    model: gemma-4-26b-a4b-ternary-ov

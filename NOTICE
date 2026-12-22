@@ -1,0 +1,40 @@
+gemma4-26b-bitcos-arc770
+Copyright (c) 2026 gemma4-26b-bitcos-arc770 contributors
+
+This repository is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-party works
+-----------------
+
+1. OpenVINO Toolkit
+   Copyright (c) Intel Corporation
+   License: Apache-2.0
+   Source: https://github.com/openvinotoolkit/openvino
+   The script scripts/build_openvino.ps1 downloads the official source at a
+   pinned commit and applies patches/openvino_2026.4.1_buildG.patch.
+   No OpenVINO binaries are distributed in this repository.
+
+2. Gemma-4-26B-A4B-BITCOS-Ternary-OpenVINO-A770 (model package, server, ops,
+   GPU plugin patch)
+   Author: TheSanchezian
+   Source: https://huggingface.co/TheSanchezian/Gemma-4-26B-A4B-BITCOS-Ternary-OpenVINO-A770
+   License: Apache-2.0
+   Files in this repository derived from that work:
+     - server/gemma4_server.py (modified; see the header for the change list)
+     - ops/cache_guard.py (modified: plugin_guard)
+     - patches/openvino_2026.4.1_buildG.patch (consolidated patch build D+E+F+G)
+   The model weights, custom OpenCL kernels and remaining ops are NOT
+   distributed here: scripts/gemma4.ps1 downloads them from the Hugging Face
+   repository above at setup time, under the terms of that repository.
+
+3. Gemma 4 base model
+   Copyright Google DeepMind
+   Source: https://huggingface.co/google/gemma-4-26B-A4B-it
+   License: Apache-2.0 (as declared by the upstream model repository)
+   Weights are not distributed here.
+
+4. DeepSeek Harness and dsh-localforge
+   The repository documents integration notes and an example configuration
+   under integrations/dsh-localforge/. No code of DeepSeek Harness or
+   dsh-localforge is distributed in this repository. All product names,
+   trademarks and registered trademarks are the property of their owners.

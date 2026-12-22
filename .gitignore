@@ -1,0 +1,38 @@
+# Local runtime (model, ops, venv, OpenVINO source/build, caches, logs)
+runtime/
+cache/
+cache_*/
+.OpenVINO_cache/
+
+# Directories from the upstream Hugging Face snapshot (downloaded at setup)
+/venv/
+/model/
+/mtp/
+/vision_int8_ov/
+/wheels/
+/plugin/
+/logs/
+/_openvino/
+/_setup/
+/ops/kernels/
+/ops/__pycache__/
+__pycache__/
+*.pyc
+
+# Model and build artifacts that must never be committed
+*.bin
+*.blob
+*.whl
+*.dll
+*.so
+*.dylib
+*.exe
+*.obj
+*.pdb
+*.log
+
+# Local scratch / reports
+*.csv
+*.tmp
+*.bak
+*.orig
