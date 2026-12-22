@@ -335,7 +335,15 @@ def format_gemma4_tool_response_block(name, content) -> str:
 
 def _gemma_system_block(messages, enable_thinking: bool, tools) -> tuple[str, list[dict]]:
     loop = list(messages or [])
-    has_sys = bool(loop and loop[0].get("role") in ("system", "developer"))
+    sys_chunks: list[str] = []
+    has_sys = False
+    while loop and loop[0].get("role") in ("system", "developer"):
+        has_sys = True
+        chunk = extract_text_content(loop[0].get("content")).strip()
+        if chunk:
+            sys_chunks.append(chunk)
+        loop = loop[1:]
+    sys_txt = "\n\n".join(sys_chunks)
     tool_blocks = []
     if isinstance(tools, list):
         for t in tools:
@@ -347,64 +355,86 @@ def _gemma_system_block(messages, enable_thinking: bool, tools) -> tuple[str, li
     parts = ["<|turn>system\n"]
     if enable_thinking:
         parts.append("<|think|>\n")
-    if has_sys:
-        txt = extract_text_content(loop[0].get("content")).strip()
-        if txt:
-            parts.append(txt)
-        loop = loop[1:]
+    if sys_txt:
+        parts.append(sys_txt)
+        if tool_blocks:
+            parts.append("\n")
     parts.extend(tool_blocks)
     parts.append("<turn|>\n")
     return "".join(parts), loop
 
 
-def _render_gemma4_message_turns(loop_msgs: list[dict]) -> str:
-    out = []
+def _render_gemma4_message_turns(loop_msgs: list[dict]) -> tuple[str, bool]:
+    out: list[str] = []
     call_names: dict[str, str] = {}
+    ends_with_tool_response = False
     i = 0
     n = len(loop_msgs)
     while i < n:
         msg = loop_msgs[i]
         role = msg.get("role", "user")
         if role == "tool":
-            tname = msg.get("name") or call_names.get(str(msg.get("tool_call_id") or ""), "unknown")
-            out.append(format_gemma4_tool_response_block(tname, extract_text_content(msg.get("content"))))
-            i += 1
+            while i < n and loop_msgs[i].get("role") == "tool":
+                tmsg = loop_msgs[i]
+                tname = tmsg.get("name") or call_names.get(str(tmsg.get("tool_call_id") or ""), "unknown")
+                out.append(format_gemma4_tool_response_block(tname, extract_text_content(tmsg.get("content"))))
+                i += 1
+            if i == n:
+                ends_with_tool_response = True
+            else:
+                out.append("<turn|>\n")
             continue
         if role == "assistant":
             out.append("<|turn>model\n")
-            txt = strip_thinking(extract_text_content(msg.get("content")))
-            if txt:
-                out.append(txt)
-            tcs = msg.get("tool_calls") or []
-            last_name = "unknown"
-            for tc in tcs:
-                if not isinstance(tc, dict):
-                    continue
-                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
-                if not isinstance(fn, dict):
-                    continue
-                name = str(fn.get("name") or "")
-                if not name:
-                    continue
-                last_name = name
-                out.append(format_gemma4_tool_call_block(name, fn.get("arguments")))
-                if tc.get("id"):
-                    call_names[str(tc.get("id"))] = name
-            j = i + 1
-            while j < n and loop_msgs[j].get("role") == "tool":
-                tmsg = loop_msgs[j]
-                tname = tmsg.get("name") or call_names.get(str(tmsg.get("tool_call_id") or "")) or last_name
-                out.append(format_gemma4_tool_response_block(tname, extract_text_content(tmsg.get("content"))))
-                j += 1
-            out.append("<turn|>\n")
-            i = j
+            while i < n and loop_msgs[i].get("role") == "assistant":
+                amsg = loop_msgs[i]
+                txt = strip_thinking(extract_text_content(amsg.get("content")))
+                if txt:
+                    out.append(txt)
+                tcs = amsg.get("tool_calls") or []
+                last_name = "unknown"
+                for tc in tcs:
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    if not isinstance(fn, dict):
+                        continue
+                    name = str(fn.get("name") or "")
+                    if not name:
+                        continue
+                    last_name = name
+                    out.append(format_gemma4_tool_call_block(name, fn.get("arguments")))
+                    if tc.get("id"):
+                        call_names[str(tc.get("id"))] = name
+                i += 1
+                saw_tool_after = False
+                while i < n and loop_msgs[i].get("role") == "tool":
+                    saw_tool_after = True
+                    tmsg = loop_msgs[i]
+                    tname = tmsg.get("name") or call_names.get(str(tmsg.get("tool_call_id") or "")) or last_name
+                    out.append(format_gemma4_tool_response_block(tname, extract_text_content(tmsg.get("content"))))
+                    i += 1
+                if saw_tool_after:
+                    if i < n and loop_msgs[i].get("role") == "assistant":
+                        continue
+                    if i == n:
+                        ends_with_tool_response = True
+                    else:
+                        out.append("<turn|>\n")
+                else:
+                    out.append("<turn|>\n")
+                break
             continue
-        g_role = "model" if role == "assistant" else role
-        txt = extract_text_content(msg.get("content"))
-        txt = txt.strip()
-        out.append(f"<|turn>{g_role}\n{txt}<turn|>\n")
-        i += 1
-    return "".join(out)
+        g_role = role
+        chunks: list[str] = []
+        while i < n and loop_msgs[i].get("role", "user") == role:
+            txt = extract_text_content(loop_msgs[i].get("content")).strip()
+            if txt:
+                chunks.append(txt)
+            i += 1
+        merged = "\n\n".join(chunks)
+        out.append(f"<|turn>{g_role}\n{merged}<turn|>\n")
+    return "".join(out), ends_with_tool_response
 
 
 def format_gemma4_prompt(messages: list[dict], enable_thinking: bool = True, tools=None) -> str:
@@ -412,8 +442,10 @@ def format_gemma4_prompt(messages: list[dict], enable_thinking: bool = True, too
     out = ["<bos>"]
     sys_block, loop_msgs = _gemma_system_block(messages, enable_thinking, tools)
     out.append(sys_block)
-    out.append(_render_gemma4_message_turns(loop_msgs))
-    out.append("<|turn>model\n")
+    turns_str, ends_with_tool_response = _render_gemma4_message_turns(loop_msgs)
+    out.append(turns_str)
+    if not ends_with_tool_response:
+        out.append("<|turn>model\n")
     if not enable_thinking:
         out.append("<|channel>thought\n<channel|>")
     return "".join(out)
@@ -782,6 +814,13 @@ def split_gemma4_channels(text: str) -> tuple[bool, str, str]:
                 reasoning = reasoning[len("thought"):].lstrip("\n")
         else:
             reasoning = before
+        while True:
+            if after.startswith("<|channel>thought\n<channel|>"):
+                after = after[len("<|channel>thought\n<channel|>"):]
+            elif after.startswith("<|channel>thought<channel|>"):
+                after = after[len("<|channel>thought<channel|>"):]
+            else:
+                break
         return True, reasoning, after
     if text.startswith(THINK_START_TAG):
         return False, "", text[len(THINK_START_TAG):]
@@ -1820,7 +1859,15 @@ def build_gemma4_multimodal_inputs(
     tools = req_body.get("tools") or []
     loop_msgs = list(messages or [])
     call_names: dict[str, str] = {}
-    has_sys = bool(loop_msgs and loop_msgs[0].get("role") in ("system", "developer"))
+    sys_chunks: list[str] = []
+    has_sys = False
+    while loop_msgs and loop_msgs[0].get("role") in ("system", "developer"):
+        has_sys = True
+        chunk = extract_text_content(loop_msgs[0].get("content")).strip()
+        if chunk:
+            sys_chunks.append(chunk)
+        loop_msgs = loop_msgs[1:]
+    sys_txt = "\n\n".join(sys_chunks)
     tool_blocks = []
     if isinstance(tools, list):
         for t in tools:
@@ -1831,79 +1878,121 @@ def build_gemma4_multimodal_inputs(
         sys_parts = ["<|turn>system\n"]
         if enable_thinking:
             sys_parts.append("<|think|>\n")
-        if has_sys:
-            sys_txt = extract_text_content(loop_msgs[0].get("content")).strip()
-            if sys_txt:
-                sys_parts.append(sys_txt)
-            loop_msgs = loop_msgs[1:]
+        if sys_txt:
+            sys_parts.append(sys_txt)
+            if tool_blocks:
+                sys_parts.append("\n")
         sys_parts.extend(tool_blocks)
         sys_parts.append("<turn|>\n")
         ids.extend(_enc("".join(sys_parts)))
 
     mi_idx = 0
     n_msgs = len(loop_msgs)
+    ends_with_tool_response = False
     while mi_idx < n_msgs:
         msg = loop_msgs[mi_idx]
         role = msg.get("role", "user")
         if role == "tool":
-            tname = msg.get("name") or call_names.get(str(msg.get("tool_call_id") or ""), "unknown")
-            ids.extend(_enc(format_gemma4_tool_response_block(tname, extract_text_content(msg.get("content")))))
-            mi_idx += 1
+            while mi_idx < n_msgs and loop_msgs[mi_idx].get("role") == "tool":
+                tmsg = loop_msgs[mi_idx]
+                tname = tmsg.get("name") or call_names.get(str(tmsg.get("tool_call_id") or ""), "unknown")
+                ids.extend(_enc(format_gemma4_tool_response_block(tname, extract_text_content(tmsg.get("content")))))
+                mi_idx += 1
+            if mi_idx == n_msgs:
+                ends_with_tool_response = True
+            else:
+                ids.extend(_enc("<turn|>\n"))
             continue
         if role == "assistant":
             ids.extend(_enc("<|turn>model\n"))
-            atxt = strip_thinking(extract_text_content(msg.get("content")))
-            if atxt:
-                ids.extend(_enc(atxt))
-            last_name = "unknown"
-            for tc in (msg.get("tool_calls") or []):
-                if not isinstance(tc, dict):
-                    continue
-                fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
-                if not isinstance(fn, dict):
-                    continue
-                aname = str(fn.get("name") or "")
-                if not aname:
-                    continue
-                last_name = aname
-                ids.extend(_enc(format_gemma4_tool_call_block(aname, fn.get("arguments"))))
-                if tc.get("id"):
-                    call_names[str(tc.get("id"))] = aname
-            mj = mi_idx + 1
-            while mj < n_msgs and loop_msgs[mj].get("role") == "tool":
-                tmsg = loop_msgs[mj]
-                tname = tmsg.get("name") or call_names.get(str(tmsg.get("tool_call_id") or "")) or last_name
-                ids.extend(_enc(format_gemma4_tool_response_block(tname, extract_text_content(tmsg.get("content")))))
-                mj += 1
-            ids.extend(_enc("<turn|>\n"))
-            mi_idx = mj
+            while mi_idx < n_msgs and loop_msgs[mi_idx].get("role") == "assistant":
+                amsg = loop_msgs[mi_idx]
+                atxt = strip_thinking(extract_text_content(amsg.get("content")))
+                if atxt:
+                    ids.extend(_enc(atxt))
+                last_name = "unknown"
+                for tc in (amsg.get("tool_calls") or []):
+                    if not isinstance(tc, dict):
+                        continue
+                    fn = tc.get("function") if isinstance(tc.get("function"), dict) else tc
+                    if not isinstance(fn, dict):
+                        continue
+                    aname = str(fn.get("name") or "")
+                    if not aname:
+                        continue
+                    last_name = aname
+                    ids.extend(_enc(format_gemma4_tool_call_block(aname, fn.get("arguments"))))
+                    if tc.get("id"):
+                        call_names[str(tc.get("id"))] = aname
+                mi_idx += 1
+                saw_tool_after = False
+                while mi_idx < n_msgs and loop_msgs[mi_idx].get("role") == "tool":
+                    saw_tool_after = True
+                    tmsg = loop_msgs[mi_idx]
+                    tname = tmsg.get("name") or call_names.get(str(tmsg.get("tool_call_id") or "")) or last_name
+                    ids.extend(_enc(format_gemma4_tool_response_block(tname, extract_text_content(tmsg.get("content")))))
+                    mi_idx += 1
+                if saw_tool_after:
+                    if mi_idx < n_msgs and loop_msgs[mi_idx].get("role") == "assistant":
+                        continue
+                    if mi_idx == n_msgs:
+                        ends_with_tool_response = True
+                    else:
+                        ids.extend(_enc("<turn|>\n"))
+                else:
+                    ids.extend(_enc("<turn|>\n"))
+                break
             continue
-        g_role = "model" if role == "assistant" else role
-        content = msg.get("content")
+
+        g_role = role
         ids.extend(_enc(f"<|turn>{g_role}\n"))
+        media_items = []
+        text_chunks: list[str] = []
+        while mi_idx < n_msgs and loop_msgs[mi_idx].get("role", "user") == role:
+            content = loop_msgs[mi_idx].get("content")
+            if isinstance(content, list):
+                tparts = []
+                for item in content:
+                    if isinstance(item, str):
+                        tparts.append(item)
+                    elif isinstance(item, dict):
+                        tp = item.get("type", "")
+                        if tp == "text":
+                            tparts.append(str(item.get("text", "")))
+                        elif tp in ("image_url", "image", "video_url", "video"):
+                            media_items.append(item)
+                txt = "".join(tparts).strip()
+            else:
+                txt = extract_text_content(content).strip()
+            if txt:
+                text_chunks.append(txt)
+            mi_idx += 1
 
-        if isinstance(content, list):
-            media_items = []
-            text_parts = []
-            for item in content:
-                if isinstance(item, str):
-                    text_parts.append(item)
-                elif isinstance(item, dict):
-                    tp = item.get("type", "")
-                    if tp == "text":
-                        text_parts.append(str(item.get("text", "")))
-                    elif tp in ("image_url", "image", "video_url", "video"):
-                        media_items.append(item)
-
-            # Place all image/video tokens BEFORE text per Gemma 4's multimodal convention
-            for mi in media_items:
-                tp = mi.get("type", "")
-                if tp in ("video_url", "video"):
-                    src = _resolve_media_url(mi, "video_url")
-                    item_fps = mi.get("video_fps", req_vid_fps)
-                    if isinstance(mi.get("video_url"), dict) and "fps" in mi["video_url"]:
-                        item_fps = float(mi["video_url"]["fps"])
-                    frame_pairs = vision_enc.encode_video_source(src, video_fps=item_fps, video_tokens=req_vid_toks)
+        # Place all image/video tokens BEFORE text per Gemma 4's multimodal convention
+        for mi in media_items:
+            tp = mi.get("type", "")
+            if tp in ("video_url", "video"):
+                src = _resolve_media_url(mi, "video_url")
+                item_fps = mi.get("video_fps", req_vid_fps)
+                if isinstance(mi.get("video_url"), dict) and "fps" in mi["video_url"]:
+                    item_fps = float(mi["video_url"]["fps"])
+                frame_pairs = vision_enc.encode_video_source(src, video_fps=item_fps, video_tokens=req_vid_toks)
+                for fi, (ts, emb) in enumerate(frame_pairs):
+                    if fi > 0:
+                        ids.extend(_enc(" "))
+                    ids.extend(_enc(f"[{ts:.1f}s] "))
+                    ids.append(BOI_TOKEN_ID)
+                    v_start = len(ids)
+                    n_tok = int(emb.shape[0])
+                    ids.extend([IMAGE_TOKEN_ID] * n_tok)
+                    vision_spans.append((v_start, emb))
+                    ids.append(EOI_TOKEN_ID)
+                    n_video_frames += 1
+                    n_vision_tokens += n_tok
+            else:
+                src = _resolve_media_url(mi, "image_url")
+                if _is_video_source(src):
+                    frame_pairs = vision_enc.encode_video_source(src, video_fps=req_vid_fps, video_tokens=req_vid_toks)
                     for fi, (ts, emb) in enumerate(frame_pairs):
                         if fi > 0:
                             ids.extend(_enc(" "))
@@ -1917,46 +2006,23 @@ def build_gemma4_multimodal_inputs(
                         n_video_frames += 1
                         n_vision_tokens += n_tok
                 else:
-                    src = _resolve_media_url(mi, "image_url")
-                    if _is_video_source(src):
-                        frame_pairs = vision_enc.encode_video_source(src, video_fps=req_vid_fps, video_tokens=req_vid_toks)
-                        for fi, (ts, emb) in enumerate(frame_pairs):
-                            if fi > 0:
-                                ids.extend(_enc(" "))
-                            ids.extend(_enc(f"[{ts:.1f}s] "))
-                            ids.append(BOI_TOKEN_ID)
-                            v_start = len(ids)
-                            n_tok = int(emb.shape[0])
-                            ids.extend([IMAGE_TOKEN_ID] * n_tok)
-                            vision_spans.append((v_start, emb))
-                            ids.append(EOI_TOKEN_ID)
-                            n_video_frames += 1
-                            n_vision_tokens += n_tok
-                    else:
-                        emb = vision_enc.encode_image_source(src, max_soft_tokens=req_img_toks)
-                        ids.append(BOI_TOKEN_ID)
-                        v_start = len(ids)
-                        n_tok = int(emb.shape[0])
-                        ids.extend([IMAGE_TOKEN_ID] * n_tok)
-                        vision_spans.append((v_start, emb))
-                        ids.append(EOI_TOKEN_ID)
-                        n_images += 1
-                        n_vision_tokens += n_tok
+                    emb = vision_enc.encode_image_source(src, max_soft_tokens=req_img_toks)
+                    ids.append(BOI_TOKEN_ID)
+                    v_start = len(ids)
+                    n_tok = int(emb.shape[0])
+                    ids.extend([IMAGE_TOKEN_ID] * n_tok)
+                    vision_spans.append((v_start, emb))
+                    ids.append(EOI_TOKEN_ID)
+                    n_images += 1
+                    n_vision_tokens += n_tok
 
-            txt = "".join(text_parts)
-            txt = strip_thinking(txt) if g_role == "model" else txt.strip()
-            if txt:
-                ids.extend(_enc(txt))
-        else:
-            txt = extract_text_content(content)
-            txt = strip_thinking(txt) if g_role == "model" else txt.strip()
-            if txt:
-                ids.extend(_enc(txt))
-
+        merged_txt = "\n\n".join(text_chunks)
+        if merged_txt:
+            ids.extend(_enc(merged_txt))
         ids.extend(_enc("<turn|>\n"))
-        mi_idx += 1
 
-    ids.extend(_enc("<|turn>model\n"))
+    if not ends_with_tool_response:
+        ids.extend(_enc("<|turn>model\n"))
     if not enable_thinking:
         ids.extend(_enc("<|channel>thought\n<channel|>"))
 
