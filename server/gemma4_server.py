@@ -120,14 +120,44 @@ def make_dynamic_masks(pos: int, m: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 def strip_thinking(text: str) -> str:
-    """Strip <|channel>...<channel|> blocks from prior model turns (mirrors chat_template.jinja)."""
+    """Strip <|channel>...<channel|> blocks and unclosed Gemma control tails from prior model turns."""
     out = []
     for part in text.split(THINK_END_TAG):
         if "<|channel>" in part:
             out.append(part.split("<|channel>")[0])
         else:
             out.append(part)
-    return "".join(out).strip()
+    cleaned = "".join(out)
+    # Strip any unclosed raw <|tool_call>... tail (prevents poisoned tool-call loops in history)
+    idx = 0
+    kept: list[str] = []
+    while idx < len(cleaned):
+        tc_pos = cleaned.find(GEMMA_TOOL_CALL_START, idx)
+        if tc_pos < 0:
+            kept.append(cleaned[idx:])
+            break
+        kept.append(cleaned[idx:tc_pos])
+        end_pos = cleaned.find(GEMMA_TOOL_CALL_END, tc_pos + len(GEMMA_TOOL_CALL_START))
+        if end_pos < 0:
+            # Unclosed tool call in plain assistant text — drop tail completely
+            break
+        idx = end_pos + len(GEMMA_TOOL_CALL_END)
+    return "".join(kept).strip()
+
+
+def _detect_repetition_loop(gen: list[int]) -> tuple[int, int] | None:
+    """Detect exact periodic token repetition at the tail of `gen`. Returns (period, span) or None."""
+    n = len(gen)
+    if n < 192:
+        return None
+    for p in range(1, 129):
+        min_repeats = 16 if p <= 4 else (10 if p <= 12 else 6)
+        need = max(192, p * min_repeats)
+        if n >= need:
+            tail = gen[-need:]
+            if tail[:-p] == tail[p:]:
+                return p, need
+    return None
 
 
 def extract_text_content(content) -> str:
@@ -2300,6 +2330,7 @@ class Gemma4Engine:
         ids: list[int],
         use_prefix_cache: bool = False,
         vision_spans: list[tuple[int, np.ndarray]] | None = None,
+        on_progress=None,
     ):
         has_vision = bool(vision_spans)
         if has_vision:
@@ -2321,6 +2352,8 @@ class Gemma4Engine:
         if start_idx == 0:
             self.req.reset_state()
             self.pos = 0
+        # Invalidate cached IDs before chunk loop so a mid-prefill abort never leaves stale prefix cache.
+        self._cached_ids = []
         chunk_sz = max(1, min(int(self.args.prefill_chunk), 128 if self.mask_free_ip else (16 if self.fixed_kv else 512)))
         mtp_m = (1 + self.mtp_k) if self.mtp_enabled else 1
         logits = None
@@ -2371,6 +2404,8 @@ class Gemma4Engine:
                 aux_chunks.append(self.last_aux)
             self.pos += len(chunk)
             s += len(chunk)
+            if on_progress is not None:
+                on_progress()
         if self.eagle3_enabled and self.eagle3 is not None and aux_chunks:
             self.eagle3.observe_prefill(ids, np.concatenate(aux_chunks, axis=1))
         self._cached_ids = [] if has_vision else list(ids)
@@ -2508,11 +2543,13 @@ class FakeEngine:
         lg[self.script[min(idx, len(self.script) - 1)]] = 25.0
         return lg
 
-    def prefill(self, ids: list[int], use_prefix_cache: bool = False, vision_spans=None) -> np.ndarray:
+    def prefill(self, ids: list[int], use_prefix_cache: bool = False, vision_spans=None, on_progress=None) -> np.ndarray:
         self.i = 0
         self.pos = len(ids)
         if self.eagle3 is not None:
             self.eagle3.observe_prefill(ids, np.zeros((1, len(ids), 1), dtype=np.float32))
+        if on_progress is not None:
+            on_progress()
         return self._lg_at(0)
 
     def step(self, tok: int) -> np.ndarray:
@@ -2567,6 +2604,8 @@ class Gemma4Server:
         self.rng = np.random.default_rng(args.seed)
         self.think_end_ids = tok.encode(THINK_END_TAG, add_special_tokens=False).ids
         self._think_end_single = self.think_end_ids[0] if len(self.think_end_ids) == 1 else None
+        self.channel_start_ids = tok.encode("<|channel>", add_special_tokens=False).ids
+        self._channel_start_single = self.channel_start_ids[0] if len(self.channel_start_ids) == 1 else None
         try:
             self.tool_call_end_ids = set(tok.encode(GEMMA_TOOL_CALL_END, add_special_tokens=False).ids)
         except Exception:
@@ -2710,7 +2749,7 @@ class Gemma4Server:
                 params["repeat_penalty"] = rp
         return params
 
-    def generate_chat(self, body: dict, emit_delta=None, emit_tool_call=None) -> dict:
+    def generate_chat(self, body: dict, emit_delta=None, emit_tool_call=None, on_keepalive=None) -> dict:
         """Run chat completion generation.
 
         emit_delta(field, text) is called for SSE streaming where field is 'reasoning_content' or 'content'.
@@ -2804,8 +2843,9 @@ class Gemma4Server:
                     emit_delta("reasoning_content", c_txt[stream_state["sent_r"]:safe_end])
                     stream_state["sent_r"] = safe_end
             else:
-                if cur_text.startswith("<|channel>") or (
-                    len(cur_text) < len("<|channel>") and "<|channel>".startswith(cur_text)
+                if len(cur_text) <= 128 and (
+                    cur_text.startswith("<|channel>")
+                    or (len(cur_text) < len("<|channel>") and "<|channel>".startswith(cur_text))
                 ):
                     return
                 if len(c_txt) > stream_state["sent_c"]:
@@ -2828,10 +2868,30 @@ class Gemma4Server:
         mtp_prop_ms = 0.0
         pld_lookup_ms = 0.0
 
-        with self.lock:
+        if self.args.log:
+            print(
+                f"[gemma4] start: prompt={len(prompt_ids)} max_tokens={max_tokens} "
+                f"tools={len(req_tools)} temp={sample_params.get('temperature', 1.0)} think={enable_thinking}",
+                flush=True,
+            )
+
+        if on_keepalive is not None:
+            while not self.lock.acquire(timeout=5.0):
+                on_keepalive(force=True)
+        else:
+            self.lock.acquire()
+        try:
+            if on_keepalive is not None:
+                on_keepalive(force=True)
             t0 = time.perf_counter()
-            lg = self.eng.prefill(prompt_ids, vision_spans=vision_spans)
+            lg = self.eng.prefill(prompt_ids, vision_spans=vision_spans, on_progress=on_keepalive)
             t1 = time.perf_counter()
+            if self.args.log:
+                print(
+                    f"[gemma4] prefill: prompt={len(prompt_ids)} ({(t1 - t0) * 1e3:.0f}ms, "
+                    f"{len(prompt_ids) / max(t1 - t0, 1e-6):.1f} tok/s)",
+                    flush=True,
+                )
 
             hist = list(prompt_ids)
             gen: list[int] = []
@@ -2839,18 +2899,26 @@ class Gemma4Server:
             text = ""
             forced_close_done = False
             think_closed_seen = not enable_thinking
+            spurious_channel_open = False
+            spurious_channel_closed = False
             think_end_gen_idx: int | None = None
             in_code_block = False
             need_per_tok_decode = (emit_delta is not None) or bool(stops)
             te_single = self._think_end_single
             te_seq = self.think_end_ids
             te_len = len(te_seq)
+            cs_single = self._channel_start_single
+            cs_seq = self.channel_start_ids
+            cs_len = len(cs_seq)
             comp_pld_streak = False
             fence_toggles = self._code_fence_toggles
             pld_code_only = not bool(getattr(self.args, "pld_all", False))
+            last_loop_check = 0
+            loop_broken: tuple[int, int] | None = None
 
             def _mark_think_closed(tok_id: int) -> None:
                 nonlocal think_closed_seen, in_code_block, think_end_gen_idx
+                nonlocal spurious_channel_open, spurious_channel_closed
                 if not think_closed_seen:
                     if te_single is not None:
                         if tok_id == te_single:
@@ -2861,12 +2929,41 @@ class Gemma4Server:
                         think_closed_seen = True
                         think_end_gen_idx = len(gen)
                         in_code_block = False
-                elif tok_id in fence_toggles:
+                elif not enable_thinking and not spurious_channel_closed:
+                    if not spurious_channel_open:
+                        if len(gen) <= 4 and (
+                            (cs_single is not None and tok_id == cs_single)
+                            or (cs_len > 0 and len(gen) >= cs_len and gen[-cs_len:] == cs_seq)
+                        ):
+                            spurious_channel_open = True
+                    else:
+                        if (te_single is not None and tok_id == te_single) or (
+                            te_len > 0 and len(gen) >= te_len and gen[-te_len:] == te_seq
+                        ):
+                            spurious_channel_open = False
+                            spurious_channel_closed = True
+                if think_closed_seen and tok_id in fence_toggles:
                     in_code_block = not in_code_block
+
+            def _check_loop() -> bool:
+                nonlocal last_loop_check, loop_broken, finish_reason, text
+                if len(gen) >= 192 and (len(gen) - last_loop_check) >= 16:
+                    last_loop_check = len(gen)
+                    hit = _detect_repetition_loop(gen)
+                    if hit is not None:
+                        loop_broken = hit
+                        finish_reason = "stop"
+                        if need_per_tok_decode:
+                            text = self.tok.decode(gen, skip_special_tokens=False)
+                            flush_stream(text)
+                        return True
+                return False
 
             tool_stop_ids = self.tool_call_end_ids if tools_enabled else set()
             cur_tok = sample_token(lg, hist, sample_params, self.rng)
             while len(gen) < max_tokens:
+                if on_keepalive is not None:
+                    on_keepalive()
                 if cur_tok in tool_stop_ids:
                     gen.append(cur_tok)
                     hist.append(cur_tok)
@@ -2879,6 +2976,34 @@ class Gemma4Server:
                 if cur_tok in EOS_IDS:
                     finish_reason = "stop"
                     break
+
+                # Force-close unexpected <|channel> emitted under --think off after 16 tokens
+                if (
+                    not enable_thinking
+                    and spurious_channel_open
+                    and not spurious_channel_closed
+                    and len(gen) >= 16
+                ):
+                    spurious_channel_open = False
+                    spurious_channel_closed = True
+                    for tid in self.think_end_ids:
+                        if len(gen) >= max_tokens:
+                            break
+                        gen.append(tid)
+                        hist.append(tid)
+                        lg = self.eng.step(tid)
+                    if self.args.log:
+                        print(
+                            f"[gemma4] WARNING: force-closed unexpected <|channel> under think=off at {len(gen)} tok",
+                            flush=True,
+                        )
+                    if need_per_tok_decode:
+                        text = self.tok.decode(gen, skip_special_tokens=False)
+                        flush_stream(text)
+                    if len(gen) >= max_tokens:
+                        break
+                    cur_tok = sample_token(lg, hist, sample_params, self.rng)
+                    continue
 
                 # Optional think-budget enforcement (O(1) check via token ID tracking!)
                 if (
@@ -2928,6 +3053,9 @@ class Gemma4Server:
                             break
                     flush_stream(text)
 
+                if _check_loop():
+                    break
+
                 # Think-budget strictness: don't let a speculative batch cross the budget.
                 # MTP uses fixed verify shapes, so skip it when fewer than K think tokens remain;
                 # PLD/EAGLE-3 drafts below are capped to the remaining room.
@@ -2941,6 +3069,7 @@ class Gemma4Server:
                     self.eng.mtp_enabled
                     and self.eng.mtp is not None
                     and self.eng.last_hn is not None
+                    and not spurious_channel_open
                     and cur_tok not in MEDIA_PLACEHOLDER_IDS
                     and self.eng.pos + 1 + max(self.eng.mtp_k, self.eng.pld_k if self.eng.pld_mtp_enabled else 0) <= self.args.ctx
                     and (max_tokens - len(gen)) >= 2
@@ -3026,7 +3155,7 @@ class Gemma4Server:
                                     flush_stream(text)
                                     break
                             flush_stream(text)
-                        if hit_stop_or_eos or len(gen) >= max_tokens:
+                        if hit_stop_or_eos or len(gen) >= max_tokens or _check_loop():
                             break
                         cur_tok = next_tok
                         continue
@@ -3038,7 +3167,7 @@ class Gemma4Server:
                     rem_budget = min(rem_budget, max(0, think_room))
                 draft: list[int] = []
                 draft_src = ""
-                if rem_budget >= 2 and not stops:
+                if rem_budget >= 2 and not stops and not spurious_channel_open:
                     if self.eng.pld_enabled and ((not pld_code_only) or (think_closed_seen and in_code_block)):
                         draft = pld_find_draft(
                             hist,
@@ -3091,7 +3220,7 @@ class Gemma4Server:
                     if need_per_tok_decode:
                         text = self.tok.decode(gen, skip_special_tokens=False)
                         flush_stream(text)
-                    if hit_tool_end or len(gen) >= max_tokens:
+                    if hit_tool_end or len(gen) >= max_tokens or _check_loop():
                         break
                     cur_tok = next_tok
                 else:
@@ -3103,6 +3232,8 @@ class Gemma4Server:
                 text = self.tok.decode(gen, skip_special_tokens=False)
 
             t2 = time.perf_counter()
+        finally:
+            self.lock.release()
 
         closed, reasoning, content = split_gemma4_channels(text)
         # Flush any trailing unemitted characters in streaming mode
@@ -3196,6 +3327,12 @@ class Gemma4Server:
             timings["eagle3_sync_ms"] = round(e3_sync_ms, 1)
 
         if self.args.log:
+            if loop_broken is not None:
+                print(
+                    f"[gemma4] WARNING: broke repetition loop (period={loop_broken[0]}, "
+                    f"span={loop_broken[1]} tok, gen={n_gen}, in_tool_call={tool_filter.in_call})",
+                    flush=True,
+                )
             if tool_filter.malformed_calls:
                 print(
                     f"[gemma4] WARNING: {tool_filter.malformed_calls} malformed/unclosed <|tool_call> block(s) "
@@ -3683,10 +3820,21 @@ def make_handler(srv: Gemma4Server):
             cid = f"chatcmpl-{uuid.uuid4().hex[:16]}"
             created = int(time.time())
             sent_role = False
+            last_sse_write = time.monotonic()
 
             def write_sse(obj: dict):
+                nonlocal last_sse_write
                 self.wfile.write(b"data: " + json.dumps(obj, ensure_ascii=False).encode("utf-8") + b"\n\n")
                 self.wfile.flush()
+                last_sse_write = time.monotonic()
+
+            def emit_keepalive(force: bool = False):
+                nonlocal last_sse_write
+                now = time.monotonic()
+                if force or (now - last_sse_write) >= 5.0:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    last_sse_write = now
 
             def emit_delta(field: str, piece: str):
                 nonlocal sent_role
@@ -3723,7 +3871,12 @@ def make_handler(srv: Gemma4Server):
                 )
 
             try:
-                fin = srv.generate_chat(body, emit_delta=emit_delta, emit_tool_call=emit_tool_call)
+                fin = srv.generate_chat(
+                    body,
+                    emit_delta=emit_delta,
+                    emit_tool_call=emit_tool_call,
+                    on_keepalive=emit_keepalive,
+                )
                 write_sse(
                     {
                         "id": cid,
